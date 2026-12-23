@@ -16,7 +16,10 @@ export const adminPremiumAccentBtn =
 export const adminPremiumOutlineBtn =
   "rounded-xl border-emerald-200/80 bg-white text-slate-700 hover:bg-emerald-50/80";
 export const adminDestructiveBtn =
-  "bg-red-600 hover:bg-red-700 text-white rounded-lg";
+  "bg-red-600 hover:bg-red-700 text-white border border-red-600 rounded-lg shadow-sm";
+
+/** Use on any Delete / Remove action (solid red, not ghost/outline). */
+export const deleteButtonClass = adminDestructiveBtn;
 
 type Stat = { label: string; value: string | number; icon?: LucideIcon };
 
@@ -29,6 +32,8 @@ type ShellProps = {
   children: ReactNode;
   className?: string;
   variant?: AdminVariant;
+  /** Skip page title block — used when embedded in super-admin school workspace shell. */
+  embedded?: boolean;
 };
 
 export function AdminPageShell({
@@ -38,28 +43,31 @@ export function AdminPageShell({
   children,
   className,
   variant = "default",
+  embedded = false,
 }: ShellProps) {
   const premium = variant === "premium";
   return (
     <div className={cn("space-y-6 max-w-6xl", premium && "sws-admin-page", className)}>
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div>
-          <h1
-            className={cn(
-              "text-xl font-semibold tracking-tight sm:text-2xl",
-              premium ? "text-[var(--brand-navy)]" : "text-slate-900",
-            )}
-          >
-            {title}
-          </h1>
-          {description ? (
-            <p className={cn("text-sm mt-1 max-w-2xl", premium ? "text-slate-600" : "text-slate-500")}>
-              {description}
-            </p>
-          ) : null}
+      {!embedded ? (
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div>
+            <h1
+              className={cn(
+                "text-xl font-semibold tracking-tight sm:text-2xl",
+                premium ? "text-[var(--brand-navy)]" : "text-slate-900",
+              )}
+            >
+              {title}
+            </h1>
+            {description ? (
+              <p className={cn("text-sm mt-1 max-w-2xl", premium ? "text-slate-600" : "text-slate-500")}>
+                {description}
+              </p>
+            ) : null}
+          </div>
+          {actions ? <div className="flex flex-wrap gap-2 shrink-0">{actions}</div> : null}
         </div>
-        {actions ? <div className="flex flex-wrap gap-2 shrink-0">{actions}</div> : null}
-      </div>
+      ) : null}
       {children}
     </div>
   );
@@ -212,17 +220,8 @@ export function AdminProductBadge({
   );
 }
 
-export function resolveProductCodeForClassNumber(
-  classNumber: string,
-  assignments: { productCode: string; classesFrom: string; classesTo: string }[],
-): string {
-  const n = parseInt(String(classNumber).replace(/\D/g, ""), 10);
-  if (!Number.isFinite(n)) return "";
-  for (const a of assignments) {
-    const from = parseInt(a.classesFrom, 10);
-    const to = parseInt(a.classesTo, 10);
-    if (!Number.isFinite(from) || !Number.isFinite(to)) continue;
-    if (n >= Math.min(from, to) && n <= Math.max(from, to)) return a.productCode;
-  }
-  return "";
-}
+export {
+  classLicensedInAssignment,
+  resolveProductCodeForClassNumber,
+  resolveProductCodesForClassNumber,
+} from "@/lib/products";

@@ -3,17 +3,45 @@
 // - Production: MUST use HTTPS API endpoint (no mixed content)
 
 import { isCdnHostedUrl, resolveMediaUrl } from "./media-url";
+import { handleSessionSuperseded } from "./session-auth";
 
 /**
  * Production on Vercel: same-origin `/api` (vercel.json → DigitalOcean).
  * HTTP API URLs in env are ignored in production to prevent mixed-content blocks.
  */
 const PRODUCTION_API_PROXY = "";
-const PRODUCTION_ABACUS_PROXY = "/abacus-api";
 
 declare global {
   interface Window {
-    viswamDesktop?: { apiBaseUrl?: string; isDesktopApp?: boolean };
+    viswamDesktop?: {
+      apiBaseUrl?: string;
+      apiDirectUrl?: string;
+      isDesktopApp?: boolean;
+      isLocalApi?: boolean;
+      appVersion?: string;
+      ottOffline?: import('./desktop-ott-offline').DesktopOttOffline;
+      setContentProtection?: (
+        enabled: boolean,
+      ) => Promise<{ ok: boolean; enabled?: boolean; message?: string }>;
+      saveTextFile?: (
+        defaultFilename: string,
+        content: string,
+        mime?: string,
+      ) => Promise<{ ok: boolean; cancelled?: boolean; filePath?: string; message?: string }>;
+      saveBinaryFromUrl?: (
+        downloadUrl: string,
+        defaultFilename: string,
+      ) => Promise<{ ok: boolean; cancelled?: boolean; filePath?: string; message?: string }>;
+      saveBinaryFile?: (
+        defaultFilename: string,
+        base64Content: string,
+        mimeType?: string,
+      ) => Promise<{ ok: boolean; cancelled?: boolean; filePath?: string; message?: string }>;
+      fetchBinaryFromUrl?: (
+        downloadUrl: string,
+      ) => Promise<{ ok: boolean; base64?: string; status?: number; message?: string }>;
+    };
+    __VISWAM_API_DIRECT__?: string;
   }
 }
 
@@ -29,16 +57,15 @@ function resolveProductionApiBaseUrl(): string {
     if (desktop) return desktop.replace(/\/$/, "");
     return PRODUCTION_API_PROXY;
   }
+  // Smart TV packages (Tizen / webOS) call the API host directly — often HTTP on LAN/VPS.
+  if (import.meta.env.VITE_TV_BUILD === "true") {
+    const tvApi = import.meta.env.VITE_API_URL_PROD?.trim();
+    if (tvApi) return tvApi.replace(/\/$/, "");
+    return DEV_DIRECT_API;
+  }
   const fromEnv = import.meta.env.VITE_API_URL_PROD?.trim() ?? "";
   if (fromEnv.startsWith("https://")) return fromEnv.replace(/\/$/, "");
   return PRODUCTION_API_PROXY;
-}
-
-function resolveProductionAbacusBaseUrl(): string {
-  const fromEnv = import.meta.env.VITE_ABACUS_API_URL_PROD?.trim() ?? "";
-  if (fromEnv.startsWith("https://")) return fromEnv.replace(/\/$/, "");
-  if (fromEnv.startsWith("http://")) return PRODUCTION_ABACUS_PROXY;
-  return PRODUCTION_ABACUS_PROXY;
 }
 
 function resolveDevApiBaseUrl(): string {
@@ -60,21 +87,84 @@ export const API_BASE_URL =
     : resolveDevApiBaseUrl();
 
 /**
+ * Large OTT uploads must bypass Vercel /api proxy (~4.5MB limit) and hit the VPS directly.
+ */
+export function resolveLargeUploadApiBaseUrl(): string {
+  if (typeof window !== "undefined") {
+    const fromDesktop =
+      window.viswamDesktop?.apiDirectUrl?.trim() ||
+      window.viswamDesktop?.apiBaseUrl?.trim() ||
+      window.__VISWAM_API_DIRECT__?.trim();
+    if (fromDesktop) return fromDesktop.replace(/\/$/, "");
+  }
+
+  const fromEnv =
+    import.meta.env.VITE_UPLOAD_API_URL?.trim() ||
+    import.meta.env.VITE_API_URL_PROD?.trim();
+  if (fromEnv?.startsWith("http://") || fromEnv?.startsWith("https://")) {
+    return fromEnv.replace(/\/$/, "");
+  }
+
+  if (import.meta.env.MODE === "production" && !API_BASE_URL) {
+    const media = MEDIA_BASE_URL.replace(/\/$/, "");
+    // HTTPS pages cannot POST to plain HTTP (mixed content) — fall back to same-origin /api.
+    if (
+      typeof window !== "undefined" &&
+      window.location.protocol === "https:" &&
+      media.startsWith("http://")
+    ) {
+      return "";
+    }
+    return media;
+  }
+
+  // Dev with Vite proxy (API_BASE_URL === "") — large uploads must hit the backend directly.
+  if (!API_BASE_URL) {
+    return DEV_DIRECT_API;
+  }
+
+  return API_BASE_URL;
+}
+
+/**
  * Origin for /uploads/... files (DigitalOcean). API calls may use '' (Vercel /api proxy).
  */
 export const MEDIA_BASE_URL =
   import.meta.env.VITE_MEDIA_BASE_URL?.trim().replace(/\/$/, "") ||
   DEV_DIRECT_API ||
-  "http://206.189.179.75:5000";
+  "http://68.183.90.4:5000";
 
-/** Standalone Abacus API (port 5001 locally). Same DB, separate server. */
-export const ABACUS_API_BASE_URL =
-  import.meta.env.MODE === "production"
-    ? resolveProductionAbacusBaseUrl()
-    : (import.meta.env.VITE_ABACUS_API_URL || "http://localhost:5001").replace(
-        /\/$/,
-        "",
-      );
+/**
+ * Runtime media/API origin — on desktop uses Electron proxy target (local or VPS).
+ * Baked VITE_MEDIA_BASE_URL is only a fallback when preload has not set apiDirectUrl.
+ */
+export function getMediaBaseUrl(): string {
+  if (typeof window !== "undefined") {
+    const fromDesktop =
+      window.viswamDesktop?.apiDirectUrl?.trim() ||
+      window.viswamDesktop?.apiBaseUrl?.trim();
+    if (fromDesktop) return fromDesktop.replace(/\/$/, "");
+  }
+  const fromEnv = import.meta.env.VITE_MEDIA_BASE_URL?.trim();
+  if (fromEnv) return fromEnv.replace(/\/$/, "");
+  return MEDIA_BASE_URL.replace(/\/$/, "");
+}
+
+/** True when desktop shell proxies to localhost (dev / start:local). */
+export function isDesktopLocalApi(): boolean {
+  if (typeof window === "undefined") return false;
+  if (window.viswamDesktop?.isLocalApi) return true;
+  const direct = window.viswamDesktop?.apiDirectUrl?.trim() || "";
+  try {
+    const host = new URL(direct).hostname;
+    return host === "localhost" || host === "127.0.0.1";
+  } catch {
+    return false;
+  }
+}
+
+/** Abacus API — same backend as main LMS. */
+export const ABACUS_API_BASE_URL = API_BASE_URL;
 
 /** PDFs on our hosts can load in an iframe without the student proxy. */
 export function isOurBackendPdfUrl(url: string): boolean {
@@ -101,6 +191,7 @@ export function isOurBackendPdfUrl(url: string): boolean {
       host === apiHost ||
       host === "localhost" ||
       host === "127.0.0.1" ||
+      host === "68.183.90.4" ||
       host === "206.189.179.75"
     );
   } catch {
@@ -168,7 +259,8 @@ export function toAbsoluteMediaUrlForProxy(fileUrl: string): string {
   const raw = fileUrl?.trim() || "";
   if (!raw) return "";
   if (raw.startsWith("http://") || raw.startsWith("https://")) return raw;
-  const base = MEDIA_BASE_URL.replace(/\/$/, "");
+  // Desktop uses Electron apiDirectUrl at runtime — not the baked VITE_MEDIA_BASE_URL.
+  const base = getMediaBaseUrl().replace(/\/$/, "");
   return raw.startsWith("/") ? `${base}${raw}` : `${base}/${raw}`;
 }
 
@@ -185,10 +277,7 @@ export function getPdfContentPreviewProxyUrl(fileUrl: string, title?: string): s
   if (!absolute) return "";
   if (shouldFetchDirectly(absolute)) return absolute;
 
-  const token =
-    typeof window !== "undefined"
-      ? localStorage.getItem("authToken") || ""
-      : "";
+  const token = getContentAuthToken();
   return (
     `${API_BASE_URL}/api/student/content-preview` +
     `?url=${encodeURIComponent(absolute)}` +
@@ -197,20 +286,87 @@ export function getPdfContentPreviewProxyUrl(fileUrl: string, title?: string): s
   );
 }
 
+function downloadFilename(title: string, fileUrl: string): string {
+  const safeTitle = title?.trim() || "document";
+  try {
+    const pathOnly = fileUrl.startsWith("http")
+      ? new URL(fileUrl).pathname
+      : fileUrl.split("?")[0] || "";
+    const ext = pathOnly.match(/\.[a-z0-9]+$/i)?.[0] || "";
+    if (ext && safeTitle.toLowerCase().endsWith(ext.toLowerCase())) return safeTitle;
+    if (ext) return `${safeTitle}${ext}`;
+  } catch {
+    /* ignore */
+  }
+  if (/\.pdf(\?|$)/i.test(fileUrl)) {
+    return safeTitle.toLowerCase().endsWith(".pdf") ? safeTitle : `${safeTitle}.pdf`;
+  }
+  const sheetExt = fileUrl.match(/\.(xlsx|xls|ods|csv)(\?|$)/i);
+  if (sheetExt) {
+    const ext = `.${sheetExt[1].toLowerCase()}`;
+    return safeTitle.toLowerCase().endsWith(ext) ? safeTitle : `${safeTitle}${ext}`;
+  }
+  return safeTitle;
+}
+
+/** JWT / session token for authenticated content proxy fetches. */
+export function getContentAuthToken(): string {
+  if (typeof window === "undefined") return "";
+  return (
+    localStorage.getItem("authToken") ||
+    localStorage.getItem("superAdminToken") ||
+    ""
+  );
+}
+
+/** Authenticated download for PDFs, spreadsheets, and other uploaded documents. */
+export function getContentDownloadProxyUrl(fileUrl: string, title?: string): string {
+  const absolute = toAbsoluteMediaUrlForProxy(fileUrl);
+  if (!absolute) return "";
+  const token = getContentAuthToken();
+  const filename = downloadFilename(title || "document", absolute);
+  return (
+    `${API_BASE_URL}/api/student/content-download` +
+    `?url=${encodeURIComponent(absolute)}` +
+    `&filename=${encodeURIComponent(filename)}` +
+    `&token=${encodeURIComponent(token)}`
+  );
+}
+
+function isSameOriginMediaUrl(url: string): boolean {
+  if (typeof window === "undefined") return true;
+  if (url.startsWith("/") || url.startsWith("blob:") || url.startsWith("data:")) {
+    return true;
+  }
+  try {
+    return new URL(url).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
 function resolvePdfPreviewBaseUrl(fileUrl: string, title?: string): string {
   const absolute = normalizeContentFileUrl(fileUrl);
   if (!absolute) return "";
+
+  if (absolute.startsWith("blob:") || absolute.startsWith("data:")) {
+    return absolute;
+  }
 
   if (shouldFetchDirectly(absolute)) {
     return absolute;
   }
 
-  // Vercel HTTPS: /uploads is same-origin (vercel.json → DO); no student proxy/JWT needed.
+  // Same-origin /uploads (Vercel rewrite or Vite proxy) — inline iframe, no download popup.
   if (absolute.startsWith("/uploads/")) {
     return absolute;
   }
 
-  if (isOurBackendPdfUrl(absolute) && !mustProxyPdfOnClient(fileUrl)) {
+  if (
+    isOurBackendPdfUrl(absolute) &&
+    !mustProxyPdfOnClient(fileUrl) &&
+    isSameOriginMediaUrl(absolute)
+  ) {
     return absolute;
   }
 
@@ -253,10 +409,17 @@ export const apiFetch = async (endpoint: string, options: RequestInit = {}) => {
     ...(options.headers || {})
   };
 
-  return fetch(url, {
+  const response = await fetch(url, {
     ...options,
     headers
   });
+
+  if (response.status === 401 && token) {
+    const body = await response.clone().json().catch(() => ({}));
+    handleSessionSuperseded(response.status, body);
+  }
+
+  return response;
 };
 
 export default API_BASE_URL;

@@ -55,14 +55,10 @@ export default defineConfig({
           });
         },
       },
-      '/abacus-api': {
-        target: process.env.VITE_ABACUS_BACKEND_URL || 'http://localhost:5001',
+      '/uploads': {
+        target: process.env.VITE_BACKEND_URL || 'http://localhost:5000',
         changeOrigin: true,
         secure: false,
-        rewrite: (path) => {
-          const rest = path.replace(/^\/abacus-api/, '');
-          return rest.startsWith('/api/') ? rest : `/api${rest}`;
-        },
       },
     },
   },

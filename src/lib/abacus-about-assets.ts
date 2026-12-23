@@ -8,12 +8,14 @@ export const ABACUS_ABOUT_IMAGES = {
 } as const;
 
 export const ABACUS_PART_MARKERS = [
-  { top: '24%', left: '15%', title: 'Frame', text: 'Frame: Holds the entire structure.' },
-  { top: '25%', left: '64%', title: 'Heaven Beads', text: 'Heaven Beads: Each bead = 5.' },
-  { top: '37%', left: '45%', title: 'Unit Bar', text: 'Unit Bar: Divider between heaven and earth beads.' },
-  { top: '37%', left: '72%', title: 'Unit Dot', text: 'Unit Dot: Marks place value every three rods.' },
-  { top: '26%', left: '72%', title: 'Rods', text: 'Rods: Vertical lines that hold the beads.' },
-  { top: '96%', left: '62%', title: 'Earth Beads', text: 'Earth Beads: Each bead = 1.' },
+  // Positions are pixel-verified against a.png (882×510) to sit on each part's
+  // arrow/line, clear of every label's text bounding box (see marker analysis).
+  { top: '39%', left: '8%', title: 'Frame', text: 'Frame: Holds the entire structure.' },
+  { top: '41%', left: '51%', title: 'Heaven Beads', text: 'Heaven Beads: Each bead = 5.' },
+  { top: '44%', left: '25%', title: 'Unit Bar', text: 'Unit Bar: Divider between heaven and earth beads.' },
+  { top: '46%', left: '63%', title: 'Unit Dot', text: 'Unit Dot: Marks place value every three rods.' },
+  { top: '49%', left: '90%', title: 'Rods', text: 'Rods: Vertical lines that hold the beads.' },
+  { top: '94%', left: '30%', title: 'Earth Beads', text: 'Earth Beads: Each bead = 1.' },
 ] as const;
 
 export const ABACUS_INDEX_FINGER_DIAGRAMS = [
@@ -25,12 +27,12 @@ export const ABACUS_INDEX_FINGER_DIAGRAMS = [
   {
     src: ABACUS_ABOUT_IMAGES.indexHeaven,
     alt: 'Heaven bead movement with index finger',
-    caption: 'Addition / subtraction of Heaven beads with Index Finger',
+    caption: 'Subtraction of Heaven beads with Index Finger',
   },
   {
     src: ABACUS_ABOUT_IMAGES.indexAddition,
-    alt: 'Addition movement with index finger',
-    caption: 'Addition of Earth beads with Index Finger',
+    alt: 'Addition of Heaven Beads',
+    caption: 'Addition of Heaven Beads.',
   },
 ] as const;
 

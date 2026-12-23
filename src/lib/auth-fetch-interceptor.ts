@@ -1,8 +1,11 @@
 import { API_BASE_URL } from "@/lib/api-config";
 import { clearAuthData } from "@/lib/auth-utils";
+import { refreshAuthToken } from "@/lib/auth-refresh";
+import { isDesktopApp } from "@/lib/is-desktop-app";
 import { isViswamNativeShell } from "@/lib/native-shell";
 
 let redirectScheduled = false;
+let refreshInFlight: Promise<boolean> | null = null;
 
 function loginPathForCurrentApp(): string {
   return "/signin";
@@ -10,12 +13,14 @@ function loginPathForCurrentApp(): string {
 
 function shouldIgnoreUrlForSessionExpiry(urlString: string): boolean {
   try {
-    const u = urlString.includes("://") ? new URL(urlString) : new URL(urlString, API_BASE_URL);
+    const u = urlString.includes("://") ? new URL(urlString) : new URL(urlString, API_BASE_URL || window.location.origin);
     const p = u.pathname;
     return (
       p === "/api/auth/login" ||
       p === "/api/auth/register" ||
-      p === "/api/auth/logout"
+      p === "/api/auth/logout" ||
+      p === "/api/auth/refresh" ||
+      p.startsWith("/api/portal/")
     );
   } catch {
     return false;
@@ -50,19 +55,80 @@ function resolveUrlString(input: RequestInfo | URL, init?: RequestInit): string 
   return "";
 }
 
+function onAuthRoute(): boolean {
+  if (typeof window === "undefined") return false;
+  const path = window.location.pathname;
+  return (
+    path === "/" ||
+    path === "/login" ||
+    path === "/signin" ||
+    path === "/complete-profile" ||
+    path.startsWith("/auth/")
+  );
+}
+
+function redirectToCompleteProfile(): void {
+  if (typeof window === "undefined") return;
+  if (window.location.pathname === "/complete-profile") return;
+  window.location.replace("/complete-profile");
+}
+
+function notifyNativeShellLogout(): void {
+  try {
+    const w = window as Window & {
+      ReactNativeWebView?: { postMessage: (msg: string) => void };
+    };
+    w.ReactNativeWebView?.postMessage(
+      JSON.stringify({ type: "viswam-native-logout", reason: "session" }),
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
 function silentLogoutRedirect(): void {
-  // Native app injects JWT — don't replace WebView with web /signin on API errors.
-  if (isViswamNativeShell()) return;
-  if (redirectScheduled) return;
+  if (redirectScheduled || onAuthRoute()) return;
   redirectScheduled = true;
   clearAuthData();
-  const target = loginPathForCurrentApp();
-  window.location.replace(target);
+
+  // Native app (APK/iOS webview): tell the shell to open native login, and also
+  // move the webview to an auth URL so onNavigationStateChange can catch it.
+  if (isViswamNativeShell()) {
+    notifyNativeShellLogout();
+    window.location.replace("/auth/login?reason=session");
+    return;
+  }
+
+  // Desktop EXE: reload at `/` (primary login route) — avoids blank /signin reload issues.
+  if (isDesktopApp()) {
+    window.location.href = "/";
+    return;
+  }
+  window.location.replace(loginPathForCurrentApp());
 }
 
 function invalidTokenMessage(text: string): boolean {
   const t = text.toLowerCase();
   return t.includes("invalid token") || t.includes("tokenexpirederror") || t.includes("jwt expired");
+}
+
+async function tryRefreshBeforeLogout(): Promise<boolean> {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = refreshAuthToken().finally(() => {
+    refreshInFlight = null;
+  });
+  return refreshInFlight;
+}
+
+function isAuthRetry(init?: RequestInit): boolean {
+  const headers = new Headers(init?.headers as HeadersInit | undefined);
+  return headers.get("X-Auth-Retry") === "1";
+}
+
+function withAuthRetry(init?: RequestInit): RequestInit {
+  const headers = new Headers(init?.headers as HeadersInit | undefined);
+  headers.set("X-Auth-Retry", "1");
+  return { ...init, headers };
 }
 
 /**
@@ -81,19 +147,43 @@ export function installAuthFetchInterceptor(): void {
     const response = await nativeFetch(input, init);
     const url = resolveUrlString(input, init);
     const hadBearer = requestHadBearer(input, init);
+    const retried = isAuthRetry(init);
 
     if (!hadBearer || shouldIgnoreUrlForSessionExpiry(url)) {
       return response;
     }
 
-    if (response.status === 401) {
+    if (response.status === 401 && !retried) {
+      const body = await response.clone().json().catch(() => ({} as { code?: string }));
+      if (body?.code === "SESSION_SUPERSEDED") {
+        silentLogoutRedirect();
+        return response;
+      }
+      const refreshed = await tryRefreshBeforeLogout();
+      if (refreshed) {
+        return nativeFetch(input, withAuthRetry(init));
+      }
       silentLogoutRedirect();
       return response;
+    }
+
+    if (response.status === 403) {
+      const body = await response.clone().json().catch(() => ({} as { code?: string }));
+      if (body?.code === "PROFILE_INCOMPLETE") {
+        redirectToCompleteProfile();
+        return response;
+      }
     }
 
     if (response.status === 400) {
       const text = await response.clone().text().catch(() => "");
       if (invalidTokenMessage(text)) {
+        if (!retried) {
+          const refreshed = await tryRefreshBeforeLogout();
+          if (refreshed) {
+            return nativeFetch(input, withAuthRetry(init));
+          }
+        }
         silentLogoutRedirect();
       }
     }

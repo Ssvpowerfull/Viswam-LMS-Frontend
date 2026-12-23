@@ -1,5 +1,12 @@
 import { API_BASE_URL } from "@/lib/api-config";
 import { schoolAdminApiUrl } from "@/lib/school-admin-api";
+import { readUiCache, writeUiCache } from "@/lib/desktop/ui-cache";
+import { dedupeLicensedProductsByCatalog, matchPlatformProductCatalog } from "@/lib/product-catalog-match";
+import type { TeacherProductScope, TeacherProductSlot } from "@/lib/teacher-api";
+import {
+  resolveAbacusOttSubjectId,
+  ABACUS_OTT_CURRICULUM_CLASS,
+} from "@/lib/super-admin/abacus-ott-slots";
 
 export type ProductStructureType = "class_based" | "level_based";
 
@@ -10,6 +17,11 @@ export type Product = {
   code: string;
   name: string;
   description?: string;
+  /** Superadmin family group e.g. Risers, Winners, Prime, Abacus */
+  productGroup?: string;
+  /** Visible on Admin/Teacher/Student dashboards without school assignment. */
+  openAccess?: boolean;
+  posterUrl?: string;
   isPremium?: boolean;
   allowedContentTypes?: string[];
   structureType?: ProductStructureType;
@@ -20,10 +32,25 @@ export type Product = {
   catalogCategories?: string[];
   isActive?: boolean;
   sortOrder?: number;
+  periodUseSubtopics?: boolean;
+  updatedAt?: string;
 };
 
+/** Cache-bust token for dashboard poster images after super-admin updates. */
+export function productPosterCacheKey(
+  prod?: { posterUrl?: string | null; updatedAt?: string | null } | null,
+): string | undefined {
+  const url = String(prod?.posterUrl || "").trim();
+  if (!url) return undefined;
+  const at = prod?.updatedAt ? String(prod.updatedAt) : "";
+  return at ? `${url}|${at}` : url;
+}
+
 export function normalizeClassNumber(value: string) {
-  return String(value).replace(/\D/g, "") || String(value).trim();
+  const digits = String(value).replace(/\D/g, "");
+  if (!digits) return String(value).trim();
+  // "01" and "1" must match the same licensed class slot.
+  return String(parseInt(digits, 10));
 }
 
 function sortNumericStrings(nums: string[]) {
@@ -73,6 +100,15 @@ export function getSubjectsForClass(product?: Product | null, classNumber?: stri
 
 export function isLevelBasedProduct(product?: Product | null) {
   return product?.structureType === "level_based";
+}
+
+export function productStructureSlotLabel(
+  product: Product | null | undefined,
+  classNumber: string | number | undefined,
+): string {
+  const n = String(classNumber ?? "").trim();
+  if (!n) return "—";
+  return isLevelBasedProduct(product) ? `Level ${n}` : `Class ${n}`;
 }
 
 export function getProductCatalogTags(product?: Product | null) {
@@ -172,6 +208,72 @@ export async function provisionProductCurriculum(
   return { ok: true, data: json.data, message: json.message };
 }
 
+export async function ensureAbacusOttSubjectId(
+  productCode: string,
+  level: string,
+  classNumber: string = "1",
+  category = "",
+): Promise<{ ok: boolean; subjectId?: string; message?: string }> {
+  const qs = new URLSearchParams({ level, classNumber });
+  if (category.trim()) qs.set("abacusCategory", category.trim());
+  let apiMessage = "";
+  try {
+    const res = await fetch(
+      `${API_BASE_URL}/api/super-admin/products/${encodeURIComponent(productCode)}/abacus-ott-subject?${qs.toString()}`,
+      { headers: authHeaders() },
+    );
+    const json = await res.json().catch(() => ({}));
+    apiMessage = String(json?.message || "").trim();
+    const subjectId = json?.data?.subjectId as string | undefined;
+    if (res.ok && subjectId) {
+      return { ok: true, subjectId, message: json.message };
+    }
+  } catch {
+    /* try POST below */
+  }
+
+  try {
+    const res = await fetch(
+      `${API_BASE_URL}/api/super-admin/products/${encodeURIComponent(productCode)}/abacus-ott-subject`,
+      {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          level,
+          classNumber,
+          ...(category.trim() ? { abacusCategory: category.trim() } : {}),
+        }),
+      },
+    );
+    const json = await res.json().catch(() => ({}));
+    apiMessage = String(json?.message || apiMessage || "").trim();
+    const subjectId = json?.data?.subjectId as string | undefined;
+    if (res.ok && subjectId) {
+      return { ok: true, subjectId, message: json.message };
+    }
+  } catch {
+    /* fall through */
+  }
+
+  const curriculum = await fetchProductCurriculum(productCode);
+  const subjectId = curriculum
+    ? resolveAbacusOttSubjectId(
+        curriculum.subjects,
+        level,
+        classNumber || ABACUS_OTT_CURRICULUM_CLASS,
+        category,
+      )
+    : "";
+  if (subjectId) return { ok: true, subjectId };
+
+  return {
+    ok: false,
+    message:
+      apiMessage ||
+      `Could not link Abacus level ${level}. Restart the backend, then try Save again.`,
+  };
+}
+
 /** @deprecated */
 export const importSubjectsFromProduct = provisionProductCurriculum;
 
@@ -203,7 +305,57 @@ export type SchoolProductAssignment = {
   remaining?: number;
   isFull?: boolean;
   classLicenses?: { classNumber: string; maxStrength: number; subjects?: string[] }[];
+  /** Denormalized from Product — set by workspace API for dashboard posters. */
+  posterUrl?: string;
+  productUpdatedAt?: string;
 };
+
+/** Whether a class/level number is licensed under a product assignment row. */
+export function classLicensedInAssignment(
+  assignment: Pick<SchoolProductAssignment, "productCode" | "classesFrom" | "classesTo" | "classLicenses">,
+  classNumber: string,
+): boolean {
+  if (!assignment?.productCode) return false;
+  const cn = normalizeClassNumber(classNumber);
+  if (assignment.classLicenses?.length) {
+    return assignment.classLicenses.some(
+      (l) => normalizeClassNumber(l.classNumber) === cn,
+    );
+  }
+  const fromRaw = String(assignment.classesFrom ?? "").trim();
+  const toRaw = String(assignment.classesTo ?? "").trim();
+  // Product code licensed without a class range (legacy productCodes-only rows).
+  if (!fromRaw && !toRaw) return Boolean(cn);
+  const n = parseInt(cn, 10);
+  const from = parseInt(fromRaw, 10);
+  const to = parseInt(toRaw, 10);
+  if (!Number.isFinite(n) || !Number.isFinite(from) || !Number.isFinite(to)) return false;
+  return n >= Math.min(from, to) && n <= Math.max(from, to);
+}
+
+/** First licensed product for a grade (legacy single-product lookups). */
+export function resolveProductCodeForClassNumber(
+  classNumber: string,
+  assignments: SchoolProductAssignment[],
+): string {
+  const match = assignments.find((a) => classLicensedInAssignment(a, classNumber));
+  return match?.productCode || "";
+}
+
+/** All licensed products for a grade (schools may license multiple products per class). */
+export function resolveProductCodesForClassNumber(
+  classNumber: string,
+  assignments: SchoolProductAssignment[],
+): string[] {
+  return [
+    ...new Set(
+      assignments
+        .filter((a) => classLicensedInAssignment(a, classNumber))
+        .map((a) => a.productCode)
+        .filter(Boolean),
+    ),
+  ];
+}
 
 export type ProductWorkspace = {
   admin: {
@@ -212,6 +364,16 @@ export type ProductWorkspace = {
     productAssignments?: SchoolProductAssignment[];
   };
   products: Product[];
+  catalogProducts?: Array<{
+    productCode: string;
+    productName: string;
+    structureType?: string;
+    productGroup?: string;
+    openAccess?: boolean;
+    posterUrl?: string;
+    updatedAt?: string;
+    sortOrder?: number;
+  }>;
   scopes: ProductScope[];
   classes: {
     _id: string;
@@ -249,6 +411,9 @@ export async function updateProduct(
       Product,
       | "name"
       | "description"
+      | "productGroup"
+      | "openAccess"
+      | "posterUrl"
       | "catalogClassNumbers"
       | "sameSubjectsForAllClasses"
       | "catalogSubjects"
@@ -256,6 +421,7 @@ export async function updateProduct(
       | "catalogCategories"
       | "structureType"
       | "isPremium"
+      | "periodUseSubtopics"
     >
   >,
 ): Promise<{ ok: boolean; data?: Product; message?: string }> {
@@ -268,8 +434,9 @@ export async function updateProduct(
   return { ok: true, data: json.data };
 }
 
-export async function fetchProducts(): Promise<Product[]> {
-  const res = await fetch(`${API_BASE_URL}/api/super-admin/products`, {
+export async function fetchProducts(opts?: { includeInactive?: boolean }): Promise<Product[]> {
+  const qs = opts?.includeInactive ? "?all=1" : "";
+  const res = await fetch(`${API_BASE_URL}/api/super-admin/products${qs}`, {
     headers: authHeaders(),
   });
   if (!res.ok) return [];
@@ -277,20 +444,123 @@ export async function fetchProducts(): Promise<Product[]> {
   return json.data || [];
 }
 
+export async function uploadProductPoster(file: File): Promise<{ ok: boolean; posterUrl?: string; message?: string }> {
+  const token = localStorage.getItem("authToken");
+  const formData = new FormData();
+  formData.append("poster", file);
+  const base = (API_BASE_URL || "").replace(/\/$/, "");
+  const res = await fetch(`${base}/api/super-admin/products/upload-poster`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token || ""}`,
+    },
+    body: formData,
+  });
+  const json = await res.json().catch(() => ({} as { posterUrl?: string; message?: string; success?: boolean }));
+  if (!res.ok || json.success === false || !json.posterUrl) {
+    return { ok: false, message: json.message || "Poster upload failed" };
+  }
+  return { ok: true, posterUrl: json.posterUrl as string };
+}
+
+export const ADMIN_HOME_UI_CACHE_KEY = "admin-home";
+
+const ADMIN_WORKSPACE_CACHE_KEY = "admin-product-workspace";
+const ADMIN_WORKSPACE_CACHE_TTL_MS = 5 * 60_000;
+
+type WorkspaceCachePayload = { workspace: ProductWorkspace | null; at: number };
+
+let adminWorkspaceMemCache: WorkspaceCachePayload | null = null;
+let adminWorkspaceInflight: Promise<ProductWorkspace | null> | null = null;
+let adminWorkspaceLiteInflight: Promise<ProductWorkspace | null> | null = null;
+
+function storeAdminWorkspaceCache(workspace: ProductWorkspace | null) {
+  const payload = { workspace, at: Date.now() };
+  adminWorkspaceMemCache = payload;
+  writeUiCache(ADMIN_WORKSPACE_CACHE_KEY, payload);
+}
+
+export function getCachedAdminProductWorkspace(
+  schoolAdminId?: string | null,
+): ProductWorkspace | null | undefined {
+  if (schoolAdminId) return undefined;
+  const now = Date.now();
+  if (
+    adminWorkspaceMemCache &&
+    now - adminWorkspaceMemCache.at < ADMIN_WORKSPACE_CACHE_TTL_MS
+  ) {
+    return adminWorkspaceMemCache.workspace;
+  }
+  const stored = readUiCache<WorkspaceCachePayload>(ADMIN_WORKSPACE_CACHE_KEY);
+  if (stored && now - stored.at < ADMIN_WORKSPACE_CACHE_TTL_MS) {
+    adminWorkspaceMemCache = stored;
+    return stored.workspace;
+  }
+  return undefined;
+}
+
+export function invalidateAdminProductWorkspaceCache(): void {
+  adminWorkspaceMemCache = null;
+  writeUiCache<WorkspaceCachePayload | null>(ADMIN_WORKSPACE_CACHE_KEY, null);
+  writeUiCache(ADMIN_HOME_UI_CACHE_KEY, null);
+  writeUiCache("teacher-home", null);
+}
+
 export async function fetchAdminProductWorkspace(
   schoolAdminId?: string | null,
+  opts?: { force?: boolean; lite?: boolean },
 ): Promise<ProductWorkspace | null> {
-  const res = await fetch(
-    schoolAdminId
-      ? schoolAdminApiUrl("/products/workspace", schoolAdminId)
-      : `${API_BASE_URL}/api/admin/products/workspace`,
-    {
-    headers: authHeaders(),
-  },
-  );
-  if (!res.ok) return null;
-  const json = await res.json();
-  return json.data || null;
+  if (opts?.force && !schoolAdminId) {
+    invalidateAdminProductWorkspaceCache();
+  }
+
+  if (!schoolAdminId && !opts?.force && !opts?.lite) {
+    const cached = getCachedAdminProductWorkspace();
+    if (cached !== undefined) return cached;
+  }
+
+  const baseUrl = schoolAdminId
+    ? schoolAdminApiUrl("/products/workspace", schoolAdminId)
+    : `${API_BASE_URL}/api/admin/products/workspace`;
+
+  const params = new URLSearchParams();
+  if (opts?.lite) params.set("lite", "1");
+  if (opts?.force && !schoolAdminId) params.set("_", String(Date.now()));
+  const query = params.toString();
+  const url = query ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}${query}` : baseUrl;
+
+  const run = async () => {
+    const res = await fetch(url, {
+      headers: authHeaders(),
+      cache: opts?.force ? "no-store" : "default",
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    const data = (json.data || null) as ProductWorkspace | null;
+
+    // Lite summary is for fast UI paint only — never replace the full workspace cache.
+    if (!schoolAdminId && data && !opts?.lite) {
+      storeAdminWorkspaceCache(data);
+    }
+
+    return data;
+  };
+
+  if (!schoolAdminId) {
+    const inflight = opts?.lite ? adminWorkspaceLiteInflight : adminWorkspaceInflight;
+    if (!opts?.force && inflight) return inflight;
+
+    const promise = run().finally(() => {
+      if (opts?.lite) adminWorkspaceLiteInflight = null;
+      else adminWorkspaceInflight = null;
+    });
+
+    if (opts?.lite) adminWorkspaceLiteInflight = promise;
+    else adminWorkspaceInflight = promise;
+    return promise;
+  }
+
+  return run();
 }
 
 /** Licensed products for a school — workspace first, then school-detail fallback. */
@@ -367,6 +637,7 @@ export async function assignSchoolProducts(
 export async function fetchClassCapacity(
   classId: string,
   productCode: string,
+  schoolAdminId?: string | null,
 ): Promise<{
   licensed: boolean;
   maxStrength: number;
@@ -376,7 +647,10 @@ export async function fetchClassCapacity(
   assignmentLabel?: string;
 } | null> {
   const q = new URLSearchParams({ classId, productCode });
-  const res = await fetch(`${API_BASE_URL}/api/admin/products/capacity?${q}`, {
+  const base = schoolAdminId
+    ? `${API_BASE_URL}/api/super-admin/schools/${schoolAdminId}/products/capacity`
+    : `${API_BASE_URL}/api/admin/products/capacity`;
+  const res = await fetch(`${base}?${q}`, {
     headers: authHeaders(),
   });
   if (!res.ok) return null;
@@ -387,4 +661,140 @@ export async function fetchClassCapacity(
 export function productLabel(code: string, products?: Product[]): string {
   const p = products?.find((x) => x.code === code);
   return p?.name || code.replace(/_/g, " ");
+}
+
+export function normalizeProductCode(code?: string | null): string {
+  return String(code || "")
+    .toUpperCase()
+    .trim()
+    .replace(/\s+/g, "_")
+    .replace(/[^A-Z0-9_]/g, "");
+}
+
+function normProductCode(code?: string | null): string {
+  return normalizeProductCode(code);
+}
+
+type ProductSortable = {
+  code?: string;
+  productCode?: string;
+  name?: string;
+  productName?: string;
+  sortOrder?: number;
+};
+
+/** Match Super Admin → Paths product rail order (`sortOrder`, then name). */
+export function compareProductsByCatalogOrder(a: ProductSortable, b: ProductSortable): number {
+  const oa = Number(a.sortOrder) || 0;
+  const ob = Number(b.sortOrder) || 0;
+  if (oa !== ob) return oa - ob;
+  const na = String(a.name || a.productName || a.code || a.productCode || "");
+  const nb = String(b.name || b.productName || b.code || b.productCode || "");
+  return na.localeCompare(nb, undefined, { numeric: true, sensitivity: "base" });
+}
+
+export function sortProductsByCatalogOrder<T extends ProductSortable>(products: T[]): T[] {
+  return [...products].sort(compareProductsByCatalogOrder);
+}
+
+/** Sort licensed scope rows using full catalog metadata when available. */
+export function sortLicensedProductsByCatalogOrder<T extends ProductSortable>(
+  rows: T[],
+  catalog?: Array<{ code?: string; sortOrder?: number; name?: string }>,
+): T[] {
+  if (!catalog?.length) return sortProductsByCatalogOrder(rows);
+  const byCode = new Map(catalog.map((p) => [normProductCode(p.code), p]));
+  return [...rows].sort((a, b) => {
+    const codeA = normProductCode(a.productCode || a.code);
+    const codeB = normProductCode(b.productCode || b.code);
+    const pa = byCode.get(codeA);
+    const pb = byCode.get(codeB);
+    return compareProductsByCatalogOrder(
+      { ...a, sortOrder: pa?.sortOrder ?? a.sortOrder, name: pa?.name ?? a.name ?? a.productName },
+      { ...b, sortOrder: pb?.sortOrder ?? b.sortOrder, name: pb?.name ?? b.name ?? b.productName },
+    );
+  });
+}
+
+/** Licensed products/classes/subjects for school admin filters (same shape as teacher scope). */
+function findWorkspaceProduct(
+  workspace: ProductWorkspace | null,
+  assignmentCode?: string,
+  assignmentName?: string,
+): Product | undefined {
+  const catalog = workspace?.products || [];
+  const normalized = normProductCode(assignmentCode);
+  const exact = catalog.find((p) => normProductCode(p.code) === normalized);
+  if (exact) return exact;
+  const hit = matchPlatformProductCatalog(assignmentCode, assignmentName);
+  if (!hit) return undefined;
+  return catalog.find(
+    (p) => matchPlatformProductCatalog(p.code, p.name)?.key === hit.key,
+  );
+}
+
+export function buildSchoolAdminProductScope(
+  workspace: ProductWorkspace | null,
+): TeacherProductScope | null {
+  if (!workspace) return null;
+
+  const assignments = workspace.admin?.productAssignments || [];
+  // Even with zero licenses, keep catalogProducts so “21st Century Skills” can show locked tiles.
+  if (!assignments.length) {
+    return {
+      teacherId: "school-admin",
+      products: [],
+      catalogProducts: workspace.catalogProducts,
+    };
+  }
+
+  const products = sortLicensedProductsByCatalogOrder(
+    dedupeLicensedProductsByCatalog(
+      assignments.map((a) => {
+    const prod = findWorkspaceProduct(workspace, a.productCode, a.productCode);
+    const isLevel = isLevelBasedProduct(prod);
+    const slots: TeacherProductSlot[] = [];
+
+    if (Array.isArray(a.classLicenses) && a.classLicenses.length) {
+      for (const lic of a.classLicenses) {
+        slots.push({
+          classNumber: String(lic.classNumber),
+          label: isLevel ? `Level ${lic.classNumber}` : `Class ${lic.classNumber}`,
+          subjects: lic.subjects || [],
+          tag: isLevel ? "categories" : "subjects",
+        });
+      }
+    } else {
+      const from = parseInt(String(a.classesFrom || ""), 10);
+      const to = parseInt(String(a.classesTo || ""), 10);
+      if (Number.isFinite(from) && Number.isFinite(to)) {
+        for (let n = Math.min(from, to); n <= Math.max(from, to); n++) {
+          slots.push({
+            classNumber: String(n),
+            label: isLevel ? `Level ${n}` : `Class ${n}`,
+            subjects: [],
+            tag: isLevel ? "categories" : "subjects",
+          });
+        }
+      }
+    }
+
+    const posterRaw = String(prod?.posterUrl || a.posterUrl || "").trim();
+    const updatedAt = prod?.updatedAt || a.productUpdatedAt;
+
+    return {
+      productCode: a.productCode,
+      productName:
+        prod?.name || matchPlatformProductCatalog(a.productCode, prod?.name || a.productCode)?.name || a.productCode,
+      structureType: isLevel ? "level_based" as const : "class_based" as const,
+      posterUrl: posterRaw || undefined,
+      updatedAt,
+      slots,
+    };
+  }),
+    ),
+    workspace?.products,
+  );
+
+  return { teacherId: "school-admin", products, catalogProducts: workspace?.catalogProducts };
 }

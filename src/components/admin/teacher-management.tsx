@@ -10,8 +10,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { API_BASE_URL } from '@/lib/api-config';
+import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
 import { schoolAdminApiUrl } from '@/lib/school-admin-api';
+import { downloadTeacherCsvTemplate, uploadTeachersCsv } from '@/lib/teacher-csv';
 import {
   fetchAdminProductWorkspace,
   fetchProducts,
@@ -21,6 +23,7 @@ import {
   type ProductWorkspace,
   type SchoolProductAssignment,
 } from '@/lib/products';
+import { productCodesMatchCatalog } from '@/lib/product-catalog-match';
 import {
   TeacherProductAssignmentEditor,
   teacherRowsFromApi,
@@ -61,6 +64,8 @@ import {
   Eye,
   EyeOff,
   Layers,
+  KeyRound,
+  Pencil,
 } from 'lucide-react';
 import { AdminTeacherDailyDialog } from '@/components/admin/AdminTeacherDailyDialog';
 import {
@@ -68,10 +73,25 @@ import {
   isValidOptionalPhoneTenDigits,
   normalizePhoneTenDigits,
 } from '@/lib/phone';
+import {
+  productAssignmentRowsIncludeAbacus,
+  schoolProductCodesIncludeAbacus,
+} from '@/components/admin/AbacusCategoryLevelFields';
+import { AbacusAccessPanel } from '@/components/admin/AbacusAccessPanel';
+import { AbacusAssignStudentsDialog } from '@/components/admin/AbacusAssignStudentsDialog';
+import {
+  fetchAbacusCatalog,
+  fetchAbacusSchoolByLmsAdmin,
+  fetchAbacusTeachers,
+  matchAbacusTeacherByLmsLogin,
+  type AbacusCategory,
+  type AbacusSchool,
+} from '@/lib/abacus-api';
 
 interface Teacher {
   id: string;
   fullName: string;
+  username: string;
   email: string;
   phone?: string;
   department?: string;
@@ -251,6 +271,7 @@ function mapTeacherFromApi(
   return {
     id,
     fullName: String(t.fullName || 'Unknown'),
+    username: String(t.username || ''),
     email: String(t.email || ''),
     phone: t.phone,
     department: t.department,
@@ -307,9 +328,11 @@ function getTeacherInitials(fullName?: string): string {
 
 type TeacherManagementProps = {
   schoolAdminId?: string;
+  /** Desktop native shell — match mobile school workspace layout. */
+  mobileParity?: boolean;
 };
 
-const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
+const TeacherManagement = ({ schoolAdminId, mobileParity = false }: TeacherManagementProps = {}) => {
   const { toast } = useToast();
   const uiVariant = schoolAdminId ? ('premium' as const) : ('default' as const);
   const adminApi = (path: string) => schoolAdminApiUrl(path, schoolAdminId);
@@ -324,18 +347,34 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
   const [schoolLicenseRows, setSchoolLicenseRows] = useState<SchoolProductAssignment[]>([]);
   const [loadingLicenses, setLoadingLicenses] = useState(false);
   const [catalogProducts, setCatalogProducts] = useState<Product[]>([]);
+  const [abacusCatalog, setAbacusCatalog] = useState<AbacusCategory[]>([]);
+  const [abacusSchool, setAbacusSchool] = useState<AbacusSchool | null>(null);
+  const [newTeacherAbacus, setNewTeacherAbacus] = useState({ category: '', level: '' });
+  const [newTeacherAbacusEnabled, setNewTeacherAbacusEnabled] = useState(false);
+  const [editTeacherAbacus, setEditTeacherAbacus] = useState({ category: '', level: '' });
+  const [editTeacherAbacusEnabled, setEditTeacherAbacusEnabled] = useState(false);
+  const [editHadAbacusProfile, setEditHadAbacusProfile] = useState(false);
   const [productAssignRows, setProductAssignRows] = useState<TeacherProductRow[]>([]);
   const [savingProductAssign, setSavingProductAssign] = useState(false);
   const [isUploadDialogOpen, setIsUploadDialogOpen] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [showNewTeacherPassword, setShowNewTeacherPassword] = useState(false);
+  const [showEditPassword, setShowEditPassword] = useState(false);
+  const [editPassword, setEditPassword] = useState('');
+  const [editProductRows, setEditProductRows] = useState<TeacherProductRow[]>([]);
+  const [savingEdit, setSavingEdit] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [editingTeacher, setEditingTeacher] = useState<Teacher | null>(null);
   const [assigningProductsTeacher, setAssigningProductsTeacher] = useState<Teacher | null>(null);
+  const [abacusStudentsOpen, setAbacusStudentsOpen] = useState(false);
+  const [abacusStudentsTeacherId, setAbacusStudentsTeacherId] = useState<string | null>(null);
+  const [abacusStudentsTeacherName, setAbacusStudentsTeacherName] = useState('');
+  const [abacusStudentsCeiling, setAbacusStudentsCeiling] = useState('');
   const [dailyDialogTeacher, setDailyDialogTeacher] = useState<Teacher | null>(null);
   const [newTeacher, setNewTeacher] = useState({
     fullName: '',
+    username: '',
     email: '',
     password: '',
     phone: '',
@@ -352,12 +391,13 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
     setLoadingLicenses(true);
     try {
       const [workspace, products, licenses] = await Promise.all([
-        fetchAdminProductWorkspace(schoolAdminId),
+        fetchAdminProductWorkspace(schoolAdminId, { force: true }),
         fetchProducts(),
         fetchSchoolLicenseAssignments(schoolAdminId),
       ]);
       setProductWorkspace(workspace);
-      setCatalogProducts(products);
+      const catalog = workspace?.products?.length ? workspace.products : products;
+      setCatalogProducts(catalog);
       const rows =
         licenses.length > 0
           ? licenses
@@ -370,19 +410,48 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
   };
 
   const findCatalogProduct = (productCode: string, products: Product[]) =>
-    products.find(
-      (p) =>
-        p.code === productCode || p.code.toUpperCase() === productCode.toUpperCase(),
-    );
+    products.find((p) => productCodesMatchCatalog(productCode, p.code, p.name));
 
   useEffect(() => {
     void refreshSchoolLicenses();
+    void loadAbacusContext();
     fetchTeachers();
     fetchSubjects();
     fetchClasses();
   }, [schoolAdminId]);
 
   const subjectsForPicker = useMemo(() => dedupeSubjectsForPicker(subjects), [subjects]);
+
+  const schoolHasAbacus = useMemo(() => {
+    const codes = [
+      ...schoolLicenseRows.map((r) => r.productCode),
+      ...(productWorkspace?.admin?.productCodes || []),
+      ...(productWorkspace?.products || []).map((p) => p.code),
+    ];
+    return (
+      schoolProductCodesIncludeAbacus(codes, catalogProducts) ||
+      productAssignmentRowsIncludeAbacus(schoolLicenseRows, catalogProducts)
+    );
+  }, [schoolLicenseRows, productWorkspace, catalogProducts]);
+
+  const loadAbacusContext = async () => {
+    if (!schoolAdminId) {
+      setAbacusCatalog([]);
+      setAbacusSchool(null);
+      return;
+    }
+    try {
+      const [catalog, linked] = await Promise.all([
+        fetchAbacusCatalog(),
+        fetchAbacusSchoolByLmsAdmin(schoolAdminId),
+      ]);
+      setAbacusCatalog(catalog);
+      setAbacusSchool(linked);
+    } catch {
+      setAbacusCatalog([]);
+      setAbacusSchool(null);
+    }
+  };
 
   const fetchTeachers = async () => {
     try {
@@ -427,6 +496,7 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
         {
           id: '1',
           fullName: 'Dr. Sarah Johnson',
+          username: 'sarah.johnson',
           email: 'sarah.johnson@school.edu',
           phone: '+1234567890',
           department: 'Mathematics',
@@ -441,6 +511,7 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
         {
           id: '2',
           fullName: 'Prof. Michael Brown',
+          username: 'michael.brown',
           email: 'michael.brown@school.edu',
           phone: '+1234567891',
           department: 'Physics',
@@ -572,10 +643,10 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
       (validProductRows[0]
         ? productLabel(validProductRows[0].productCode, catalogProducts)
         : '');
-    if (!newTeacher.fullName || !newTeacher.email || !newTeacher.password || !productName) {
+    if (!newTeacher.fullName || !newTeacher.username || !newTeacher.password || !productName) {
       toast({
         title: 'Missing required fields',
-        description: 'Name, email, password, and product name are required.',
+        description: 'Name, username, password, and product name are required.',
         variant: 'destructive',
       });
       return;
@@ -586,6 +657,15 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
         title: 'Assign products',
         description:
           'Enable at least one class or level per product and pick subjects or categories.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    if (schoolHasAbacus && newTeacherAbacusEnabled && (!newTeacherAbacus.category || !newTeacherAbacus.level)) {
+      toast({
+        title: 'Abacus level required',
+        description: 'Select Abacus category and level when Abacus access is on.',
         variant: 'destructive',
       });
       return;
@@ -618,13 +698,24 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
           'Content-Type': 'application/json' 
         },
         body: JSON.stringify({
-          ...newTeacher,
-          department: productName,
+          fullName: newTeacher.fullName.trim(),
+          username: newTeacher.username.trim(),
+          password: newTeacher.password,
           phone: normalizePhoneTenDigits(newTeacher.phone),
+          qualifications: newTeacher.qualifications.trim(),
+          department: productName,
           subjects: [],
           productAssignments: validProductRows
             .map(teacherAssignmentToApi)
             .filter((r): r is NonNullable<ReturnType<typeof teacherAssignmentToApi>> => !!r),
+          ...(schoolHasAbacus
+            ? {
+                abacusEnabled: newTeacherAbacusEnabled,
+                ...(newTeacherAbacusEnabled
+                  ? { category: newTeacherAbacus.category, level: newTeacherAbacus.level }
+                  : {}),
+              }
+            : {}),
         }),
       });
 
@@ -644,7 +735,12 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
       
       if (response.ok && (responseData.success === true || responseData.success === undefined)) {
         const addedName = newTeacher.fullName.trim();
-        setNewTeacher({ fullName: '', email: '', password: '', phone: '', department: '', qualifications: '' });
+        setNewTeacher({ fullName: '', username: '', email: '', password: '', phone: '', department: '', qualifications: '' });
+        setNewTeacherAbacus({
+          category: abacusSchool?.category || '',
+          level: abacusSchool?.level || '',
+        });
+        setNewTeacherAbacusEnabled(false);
         setNewTeacherProductRows([]);
         setShowNewTeacherPassword(false);
         setIsAddDialogOpen(false);
@@ -678,9 +774,70 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
     }
   };
 
+  const openEditTeacher = async (teacher: Teacher) => {
+    setEditingTeacher({
+      ...teacher,
+      phone: teacher.phone || '',
+      department: teacher.department || '',
+      qualifications: teacher.qualifications || '',
+    });
+    setEditPassword('');
+    setShowEditPassword(false);
+    setIsEditDialogOpen(true);
+
+    let abacusCategory = abacusSchool?.category || '';
+    let abacusLevel = abacusSchool?.level || '';
+    let abacusEnabled = false;
+    let hadProfile = false;
+    if (abacusSchool?.id && teacher.username) {
+      try {
+        const abacusTeachers = await fetchAbacusTeachers(abacusSchool.id);
+        const bare = teacher.username.trim().toLowerCase();
+        const match = abacusTeachers.find((row) => {
+          const u = String(row.username || '').trim().toLowerCase();
+          const e = String(row.email || '').trim().toLowerCase();
+          return bare === u || bare === e || e.replace(/@abacus\.com$/, '') === bare;
+        });
+        if (match) {
+          abacusEnabled = true;
+          hadProfile = true;
+          abacusCategory = match.category || abacusCategory;
+          abacusLevel = match.level || abacusLevel;
+        }
+      } catch {
+        /* keep school defaults */
+      }
+    }
+    setEditTeacherAbacusEnabled(abacusEnabled);
+    setEditHadAbacusProfile(hadProfile);
+    setEditTeacherAbacus({ category: abacusCategory, level: abacusLevel });
+
+    const { licenses, products } = await refreshSchoolLicenses();
+    const licenseRows = licenses.length ? licenses : schoolLicenseRows;
+    const productsForPicker = products.length ? products : catalogProducts;
+    const assignRows = teacherRowsFromApi(
+      teacher.productAssignments,
+      licenseRows,
+      productsForPicker,
+    );
+    setEditProductRows(
+      assignRows.length
+        ? assignRows
+        : licenseRows.length
+          ? [
+              newTeacherProductRow(
+                licenseRows[0].productCode,
+                findCatalogProduct(licenseRows[0].productCode, productsForPicker),
+                licenseRows[0],
+              ),
+            ]
+          : [],
+    );
+  };
+
   const handleEditTeacher = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingTeacher) return;
+    if (!editingTeacher || savingEdit) return;
 
     if (!isValidOptionalPhoneTenDigits(editingTeacher.phone || '')) {
       toast({
@@ -691,6 +848,36 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
       return;
     }
 
+    const trimmedPassword = editPassword.trim();
+    if (trimmedPassword.length > 0 && trimmedPassword.length < 6) {
+      toast({
+        title: 'Password too short',
+        description: 'Use at least 6 characters, or leave blank to keep the current password.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    const validProducts = editProductRows.filter((r) => isTeacherRowValid(r));
+    if (schoolAdminId && !validProducts.length) {
+      toast({
+        title: 'Incomplete assignment',
+        description: 'Enable at least one class/level per product and pick subjects or categories.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    if (schoolHasAbacus && editTeacherAbacusEnabled && (!editTeacherAbacus.category || !editTeacherAbacus.level)) {
+      toast({
+        title: 'Abacus level required',
+        description: 'Select Abacus category and level when Abacus access is on.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    setSavingEdit(true);
     try {
       const token = localStorage.getItem('authToken');
       if (!token) {
@@ -704,37 +891,138 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
 
       const response = await fetch(`${adminApi('')}/teachers/${editingTeacher.id}`, {
         method: 'PUT',
-        headers: { 
+        headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           ...editingTeacher,
           phone: normalizePhoneTenDigits(editingTeacher.phone || ''),
+          ...(schoolHasAbacus
+            ? {
+                abacusEnabled: editTeacherAbacusEnabled,
+                ...(editTeacherAbacusEnabled
+                  ? {
+                      category: editTeacherAbacus.category,
+                      level: editTeacherAbacus.level,
+                      ...(trimmedPassword.length >= 6 ? { password: trimmedPassword } : {}),
+                    }
+                  : {}),
+              }
+            : {}),
         }),
       });
 
-      if (response.ok) {
-        setEditingTeacher(null);
-        setIsEditDialogOpen(false);
-        fetchTeachers();
-        toast({
-          title: 'Teacher updated',
-          description: 'Changes were saved successfully.',
-        });
-      } else {
-        const errorData = await response.json();
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
         toast({
           title: 'Could not update teacher',
           description: errorData.message || 'Unknown error',
           variant: 'destructive',
         });
+        return;
       }
+
+      if (trimmedPassword.length >= 6) {
+        const resetRes = await fetch(adminApi(`/teachers/${editingTeacher.id}/reset-password`), {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ password: trimmedPassword }),
+        });
+        const resetData = await resetRes.json().catch(() => ({}));
+        if (!resetRes.ok) {
+          toast({
+            title: 'Profile saved, password not changed',
+            description: resetData.message || 'Could not reset password',
+            variant: 'destructive',
+          });
+        }
+      }
+
+      if (validProducts.length) {
+        const payload = validProducts
+          .map(teacherAssignmentToApi)
+          .filter((r): r is NonNullable<ReturnType<typeof teacherAssignmentToApi>> => !!r);
+        const assignRes = await saveTeacherProductAssignments(
+          editingTeacher.id,
+          payload,
+          schoolAdminId,
+        );
+        if (!assignRes.ok) {
+          toast({
+            title: 'Profile saved, products not updated',
+            description: assignRes.message || 'Try saving product assignments again.',
+            variant: 'destructive',
+          });
+        }
+      }
+
+      setEditingTeacher(null);
+      setEditPassword('');
+      setEditTeacherAbacus({ category: abacusSchool?.category || '', level: abacusSchool?.level || '' });
+      setEditTeacherAbacusEnabled(false);
+      setEditHadAbacusProfile(false);
+      setIsEditDialogOpen(false);
+      fetchTeachers();
+      toast({
+        title: 'Teacher updated',
+        description: 'Changes were saved successfully.',
+      });
     } catch (error) {
       console.error('Failed to update teacher:', error);
       toast({
         title: 'Could not update teacher',
         description: 'Please try again.',
+        variant: 'destructive',
+      });
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleResetTeacherPassword = async (teacherId: string, teacherName: string) => {
+    const password = window.prompt(
+      `Set a new password for ${teacherName} (min 6 characters):`,
+    );
+    if (!password) return;
+    if (password.trim().length < 6) {
+      toast({
+        title: 'Password too short',
+        description: 'Use at least 6 characters.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    try {
+      const token = localStorage.getItem('authToken');
+      const response = await fetch(adminApi(`/teachers/${teacherId}/reset-password`), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ password: password.trim() }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok) {
+        toast({
+          title: 'Password reset',
+          description: `${teacherName} can log in with the new password.`,
+        });
+      } else {
+        toast({
+          title: 'Reset failed',
+          description: data.message || 'Could not reset password',
+          variant: 'destructive',
+        });
+      }
+    } catch {
+      toast({
+        title: 'Reset failed',
+        description: 'Network error. Try again.',
         variant: 'destructive',
       });
     }
@@ -797,128 +1085,41 @@ const TeacherManagement = ({ schoolAdminId }: TeacherManagementProps = {}) => {
     }
 
     setIsUploading(true);
-    const formData = new FormData();
-    formData.append('file', file);
-    
-    console.log('Uploading teacher CSV file:', file.name, file.size, 'bytes');
-    console.log('API Base URL:', API_BASE_URL);
-    console.log('Upload endpoint:', `${adminApi('')}/teachers/upload`);
-    
     try {
-      const token = localStorage.getItem('authToken');
-      if (!token) {
-        toast({
-          title: 'Session expired',
-          description: 'Please log in again.',
-          variant: 'destructive',
-        });
-        setIsUploading(false);
-        return;
+      const result = await uploadTeachersCsv(file, schoolAdminId);
+      if (!result.ok) {
+        throw new Error(result.message || 'Upload failed');
       }
 
-      const response = await fetch(`${adminApi('')}/teachers/upload`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-        },
-        body: formData
-      });
-      
-      console.log('Upload response status:', response.status);
+      setIsUploadDialogOpen(false);
+      setSelectedFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      fetchTeachers();
+      fetchSubjects();
+      window.dispatchEvent(new CustomEvent('subjectsUpdated'));
 
-      if (response.ok) {
-        const result = await response.json();
-        setIsUploadDialogOpen(false);
-        setSelectedFile(null);
-        if (fileInputRef.current) {
-          fileInputRef.current.value = '';
-        }
-        fetchTeachers();
-        fetchSubjects();
-        window.dispatchEvent(new CustomEvent('subjectsUpdated'));
-
-        const newSubjects = result.createdSubjects?.length || 0;
-        let message =
-          result.message ||
-          `CSV uploaded successfully!\nCreated ${result.createdTeachers?.length || 0} teacher(s).`;
-        if (newSubjects > 0) {
-          message += `\n${newSubjects} new subject(s) added to Subject Management.`;
-        }
-
-        let description = message.replace(/\n/g, ' ');
-        if (result.errors && result.errors.length > 0) {
-          const errPreview = result.errors.slice(0, 3).join(' · ');
-          description += ` Some rows failed: ${errPreview}`;
-          if (result.errors.length > 3) {
-            description += ` (+${result.errors.length - 3} more)`;
-          }
-        }
-
-        toast({
-          title: 'CSV uploaded',
-          description,
-        });
-      } else {
-        let errorData;
-        try {
-          const text = await response.text();
-          console.log('Error response text:', text);
-          errorData = JSON.parse(text);
-        } catch (e) {
-          errorData = { 
-            message: `Server error (${response.status}): ${response.statusText}`,
-            hint: 'The server returned an error. Please check the console for details.'
-          };
-        }
-        
-        const errorMessage = errorData.message || 'Unknown error';
-        const errorHint = errorData.hint ? `\n\nHint: ${errorData.hint}` : '';
-        const fullError = errorData.error ? `${errorMessage}\n\nError details: ${errorData.error}${errorHint}` : `${errorMessage}${errorHint}`;
-        toast({
-          title: 'CSV upload failed',
-          description: fullError.replace(/\n/g, ' ').slice(0, 280),
-          variant: 'destructive',
-        });
+      const data = result.data;
+      const newSubjects = data?.createdSubjects?.length || 0;
+      let description =
+        data?.message ||
+        `Created ${data?.createdTeachers?.length || 0} teacher(s).`;
+      if (newSubjects > 0) {
+        description += ` ${newSubjects} new subject(s) added.`;
       }
+      if (data?.errors && data.errors.length > 0) {
+        description += ` Some rows failed: ${data.errors.slice(0, 3).join(' · ')}`;
+      }
+
+      toast({ title: 'CSV upload complete', description });
     } catch (error) {
-      console.error('Failed to upload CSV:', error);
-      console.error('Error details:', {
-        name: error instanceof Error ? error.name : 'Unknown',
-        message: error instanceof Error ? error.message : String(error),
-        stack: error instanceof Error ? error.stack : undefined
-      });
-      
-      let errorMessage = 'Network error';
-      if (error instanceof TypeError && error.message.includes('fetch')) {
-        errorMessage = `Cannot connect to server at ${API_BASE_URL}. Check that the backend is running.`;
-      } else if (error instanceof Error) {
-        errorMessage = error.message;
-      }
-      
       toast({
         title: 'CSV upload failed',
-        description: errorMessage,
+        description: error instanceof Error ? error.message : 'Network error',
         variant: 'destructive',
       });
     } finally {
       setIsUploading(false);
     }
-  };
-
-  const downloadTemplate = () => {
-    const csvContent = `name,email,password,phone,department,qualifications,subjects
-John Doe,john.doe@school.edu,TeacherPass1,1234567890,Mathematics,PhD in Mathematics,Mathematics,Physics
-Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistry,Chemistry,Biology`;
-
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement('a');
-    const url = URL.createObjectURL(blob);
-    link.setAttribute('href', url);
-    link.setAttribute('download', 'teacher_template.csv');
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
   };
 
   const openProductAssignDialog = async (teacher: Teacher) => {
@@ -945,6 +1146,39 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
           : [],
     );
     setIsProductAssignOpen(true);
+  };
+
+  const openAbacusStudentsAssign = async (teacher: Teacher) => {
+    if (!abacusSchool?.id) {
+      toast({
+        title: 'Abacus profile missing',
+        description: 'Create the school Abacus profile first.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    try {
+      const abacusTeachers = await fetchAbacusTeachers(abacusSchool.id);
+      const match = matchAbacusTeacherByLmsLogin(abacusTeachers, teacher);
+      if (!match) {
+        toast({
+          title: 'No Abacus teacher profile',
+          description: 'Enable Abacus on this teacher (Edit → Abacus portal), then try again.',
+          variant: 'destructive',
+        });
+        return;
+      }
+      setAbacusStudentsTeacherId(match.id);
+      setAbacusStudentsTeacherName(match.fullName || teacher.fullName);
+      setAbacusStudentsCeiling(`${match.category} · ${match.level}`);
+      setAbacusStudentsOpen(true);
+    } catch (e: unknown) {
+      toast({
+        title: 'Could not open students',
+        description: e instanceof Error ? e.message : 'Error',
+        variant: 'destructive',
+      });
+    }
   };
 
   const handleSaveProductAssignments = async (e: React.FormEvent) => {
@@ -993,6 +1227,7 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
     const q = searchTerm.toLowerCase();
     return (
       (teacher.fullName || '').toLowerCase().includes(q) ||
+      (teacher.username || '').toLowerCase().includes(q) ||
       (teacher.email || '').toLowerCase().includes(q) ||
       (teacher.department || '').toLowerCase().includes(q)
     );
@@ -1006,8 +1241,14 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
     <AdminPageShell
       variant={uiVariant}
       title="Teachers"
-      description="Add teachers and assign book products — pick classes or levels and subjects/categories from the school license."
+      embedded={mobileParity}
+      description={
+        mobileParity
+          ? undefined
+          : 'Add teachers and assign book products — pick classes or levels and subjects/categories from the school license.'
+      }
     >
+      {!mobileParity ? (
       <AdminStatGrid
         variant={uiVariant}
         stats={[
@@ -1016,9 +1257,11 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
           { label: 'Subject links', value: totalSubjects, icon: BookOpen },
         ]}
       />
+      ) : null}
 
         <AdminPanel variant={uiVariant}>
         <div className="flex flex-col sm:flex-row gap-4 items-center justify-between">
+          {!mobileParity ? (
           <div className="flex flex-col sm:flex-row gap-4 items-center">
             <div className="relative">
               <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-orange-600 w-4 h-4 sm:w-5 sm:h-5" />
@@ -1034,6 +1277,12 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
               Filter
             </Button>
           </div>
+          ) : (
+          <div>
+            <h3 className="text-base font-bold text-[var(--brand-navy)]">Teachers</h3>
+            <p className="text-sm text-slate-600 mt-0.5">Add teachers with product assignments — same as mobile.</p>
+          </div>
+          )}
           
           <div className="flex flex-col items-end gap-2">
             {!schoolAdminId ? (
@@ -1048,51 +1297,51 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
               <DialogTrigger asChild>
                 <Button variant="outline" className="border-orange-200 text-orange-700 hover:bg-orange-50 rounded-xl">
                   <Upload className="w-3 h-3 sm:w-4 sm:h-4 mr-2" />
-                  Upload CSV
+                  Bulk CSV upload
                 </Button>
               </DialogTrigger>
-              <DialogContent className="max-w-md bg-white/95 border-orange-200 backdrop-blur-xl">
+              <DialogContent className="max-w-lg bg-white/95 border-orange-200 backdrop-blur-xl">
                 <DialogHeader>
                   <DialogTitle className="text-lg sm:text-xl font-bold bg-gradient-to-r from-orange-600 to-orange-400 bg-clip-text text-transparent">
-                    Upload Teachers CSV
+                    Bulk upload teachers
                   </DialogTitle>
                   <DialogDescription className="text-gray-600 text-xs sm:text-sm">
-                    Upload a CSV file to bulk import teachers. Download the template for the correct format.
+                    Download the template, fill one row per teacher, then upload the CSV or Excel file here.
                   </DialogDescription>
                 </DialogHeader>
                 <div className="space-y-4">
                   <div className="flex items-center justify-between p-4 bg-gradient-to-r from-orange-50 to-orange-100 rounded-xl border border-orange-200">
                     <div className="flex items-center gap-3">
-                      <FileSpreadsheet className="w-6 h-6 sm:w-7 sm:h-7 lg:w-8 lg:h-8 text-orange-600" />
+                      <FileSpreadsheet className="w-8 h-8 text-orange-600" />
                       <div>
-                        <p className="font-medium text-gray-900">CSV Template</p>
-                        <p className="text-xs sm:text-sm text-gray-600">Download the template file</p>
+                        <p className="font-medium text-gray-900">CSV template</p>
+                        <p className="text-xs sm:text-sm text-gray-600">
+                          name, username, password, productcode, classnumbers, subjects (+ optional phone, email, qualifications)
+                        </p>
                       </div>
                     </div>
                     <Button
                       type="button"
                       variant="outline"
-                      onClick={downloadTemplate}
+                      onClick={downloadTeacherCsvTemplate}
                       className="border-orange-200 text-orange-700 hover:bg-orange-50"
                     >
-                      <Download className="w-3 h-3 sm:w-4 sm:h-4 mr-2" />
+                      <Download className="w-4 h-4 mr-2" />
                       Download
                     </Button>
                   </div>
                   <div>
-                    <Label htmlFor="csv-file" className="text-gray-700 font-medium mb-2 block">
-                      Select CSV File
+                    <Label htmlFor="teacher-csv-file" className="text-gray-700 font-medium mb-2 block">
+                      Upload filled CSV / Excel
                     </Label>
                     <Input
-                      id="csv-file"
+                      id="teacher-csv-file"
                       ref={fileInputRef}
                       type="file"
-                      accept=".csv"
+                      accept=".csv,.xlsx,.xls"
                       onChange={(e) => {
                         const file = e.target.files?.[0];
-                        if (file) {
-                          setSelectedFile(file);
-                        }
+                        if (file) setSelectedFile(file);
                       }}
                       className="border-orange-200 focus:border-orange-400 rounded-xl"
                     />
@@ -1107,7 +1356,7 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
                   </div>
                   <div className="bg-blue-50 border border-orange-200 rounded-xl p-3">
                     <p className="text-xs text-blue-800">
-                      <strong>Required columns:</strong> name, email, password (min 6 characters)<br />
+                      <strong>Required columns:</strong> name, username, password (min 6 characters)<br />
                       <strong>Optional columns:</strong> phone, department, qualifications, subjects (comma-separated)<br />
                       <strong>Note:</strong> CSV must include a <code className="text-xs">password</code> column (min 6 characters) for each teacher. Extra subject columns after <code className="text-xs">subjects</code> are supported.
                     </p>
@@ -1163,6 +1412,10 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
                   setShowNewTeacherPassword(false);
                   return;
                 }
+                setNewTeacherAbacus({
+                  category: abacusSchool?.category || '',
+                  level: abacusSchool?.level || '',
+                });
                 void (async () => {
                   const { licenses: refreshed, products } = await refreshSchoolLicenses();
                   const licenseRows = refreshed.length ? refreshed : schoolLicenseRows;
@@ -1206,7 +1459,7 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
                 </DialogDescription>
               </DialogHeader>
               <div className="flex-1 overflow-y-auto pr-2">
-                <form onSubmit={handleAddTeacher} id="add-teacher-form" className="space-y-4">
+                <form onSubmit={handleAddTeacher} id="add-teacher-form" className="space-y-4" noValidate>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
                     <Label htmlFor="fullName" className="text-gray-700 font-medium">Full Name</Label>
@@ -1219,14 +1472,15 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
                     />
                   </div>
                   <div>
-                    <Label htmlFor="email" className="text-slate-700 font-medium">Email</Label>
+                    <Label htmlFor="username" className="text-slate-700 font-medium">Username (login)</Label>
                     <Input
-                      id="email"
-                      type="email"
-                      value={newTeacher.email}
-                      onChange={(e) => setNewTeacher({ ...newTeacher, email: e.target.value })}
-                      className="border-slate-200 focus:border-emerald-500 focus:ring-emerald-500/20 rounded-xl bg-white"
+                      id="username"
+                      value={newTeacher.username}
+                      placeholder="Enter username"
+                      onChange={(e) => setNewTeacher({ ...newTeacher, username: e.target.value })}
+                      className="border-slate-200 focus:border-emerald-500 focus:ring-emerald-500/20 rounded-xl bg-white font-mono"
                       required
+                      autoComplete="off"
                     />
                   </div>
                   <div>
@@ -1359,6 +1613,23 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
                     />
                   )}
                 </div>
+                {schoolHasAbacus ? (
+                  <AbacusAccessPanel
+                    enabled={newTeacherAbacusEnabled}
+                    onEnabledChange={setNewTeacherAbacusEnabled}
+                    catalog={abacusCatalog}
+                    category={newTeacherAbacus.category}
+                    level={newTeacherAbacus.level}
+                    onCategoryChange={(value) =>
+                      setNewTeacherAbacus((prev) => ({ ...prev, category: value, level: '' }))
+                    }
+                    onLevelChange={(value) =>
+                      setNewTeacherAbacus((prev) => ({ ...prev, level: value }))
+                    }
+                    fieldClass="border-slate-200 focus:border-emerald-500 focus:ring-emerald-500/20 rounded-xl bg-white"
+                    levelLabel="Level (ceiling)"
+                  />
+                ) : null}
                 </form>
               </div>
               <div className="flex-shrink-0 flex justify-end space-x-3 pt-4 border-t border-gray-200 mt-4">
@@ -1378,7 +1649,7 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
         </AdminPanel>
 
         {/* Teachers Grid — stretch cards so sections align across columns */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 sm:p-4 lg:p-6 items-stretch">
+        <div className={cn(mobileParity ? 'space-y-3' : 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 sm:p-4 lg:p-6 items-stretch')}>
           {filteredTeachers.map((teacher, index) => {
             const teacherSubjects = teacher.subjects ?? [];
             const assignedClassIds = teacher.assignedClassIds ?? [];
@@ -1391,6 +1662,64 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
               'from-indigo-500 to-blue-500'
             ];
             const gradient = gradientColors[index % gradientColors.length];
+
+            if (mobileParity) {
+              return (
+                <div
+                  key={teacher.id}
+                  className="rounded-xl border border-emerald-100/80 bg-white p-4 shadow-sm"
+                >
+                  <h3 className="font-semibold text-[var(--brand-navy)] text-sm">{teacher.fullName}</h3>
+                  <p className="text-xs text-slate-600 mt-1 font-mono">
+                    {teacher.username || teacher.email || '—'}
+                  </p>
+                  <div className="flex flex-wrap gap-2 mt-3">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-8 rounded-lg text-xs"
+                      onClick={() => openEditTeacher(teacher)}
+                    >
+                      <Pencil className="h-3.5 w-3.5 mr-1" />
+                      Edit
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-8 rounded-lg text-xs"
+                      onClick={() => handleResetTeacherPassword(teacher.id, teacher.fullName)}
+                    >
+                      <KeyRound className="h-3.5 w-3.5 mr-1" />
+                      Reset
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-8 rounded-lg text-xs border-emerald-200 text-emerald-800 hover:bg-emerald-50"
+                      onClick={() => openProductAssignDialog(teacher)}
+                    >
+                      <Layers className="h-3.5 w-3.5 mr-1" />
+                      Products
+                    </Button>
+                    {schoolHasAbacus ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-8 rounded-lg text-xs border-amber-200 text-amber-900 hover:bg-amber-50"
+                        onClick={() => void openAbacusStudentsAssign(teacher)}
+                      >
+                        <Users className="h-3.5 w-3.5 mr-1" />
+                        Students
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            }
             
             return (
               <motion.div
@@ -1398,7 +1727,7 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
                 initial={{ opacity: 0, y: 20 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ delay: index * 0.1 }}
-                className="group relative overflow-hidden bg-white/80 backdrop-blur-xl rounded-3xl p-3 sm:p-4 lg:p-6 shadow-xl hover:shadow-2xl transition-all duration-300 border border-white/20 h-full flex flex-col"
+                className="group relative overflow-visible bg-white/80 backdrop-blur-xl rounded-3xl p-3 sm:p-4 lg:p-6 shadow-xl hover:shadow-2xl transition-all duration-300 border border-white/20 h-full flex flex-col"
               >
                 <div className={`absolute inset-0 bg-gradient-to-br ${gradient} opacity-5 group-hover:opacity-10 transition-opacity duration-300`}></div>
                 <div className="relative z-10 flex flex-col flex-1 min-h-0">
@@ -1410,8 +1739,8 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
                       </div>
                       <div className="min-w-0 flex-1">
                         <h3 className="font-bold text-gray-900 text-sm sm:text-base leading-tight line-clamp-2">{teacher.fullName}</h3>
-                        <p className="text-gray-600 text-xs sm:text-sm mt-1 line-clamp-2 min-h-[2.5rem] leading-snug" title={teacher.email}>
-                          {teacher.email}
+                        <p className="text-gray-600 text-xs sm:text-sm mt-1 line-clamp-2 min-h-[2.5rem] leading-snug font-mono" title={teacher.username || teacher.email}>
+                          {teacher.username || teacher.email || 'No username'}
                         </p>
                       </div>
                     </div>
@@ -1460,7 +1789,7 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
                   </div>
 
                   {/* Assigned classes — equal scroll area on all cards */}
-                  <div className="mb-4 flex flex-col flex-1 min-h-[8rem]">
+                  <div className="mb-4 flex flex-col max-h-48">
                     <div className="flex items-center justify-between gap-2 mb-2">
                       <h4 className="font-bold text-gray-900 text-xs sm:text-sm">Assigned Classes:</h4>
                       <button
@@ -1471,7 +1800,7 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
                         Edit subjects
                       </button>
                     </div>
-                    <div className="space-y-2 flex-1 overflow-y-auto max-h-48 pr-0.5">
+                    <div className="space-y-2 overflow-y-auto max-h-36 pr-0.5">
                       {assignedClassIds.length > 0 ? (
                         assignedClassIds.map((classId) => {
                           const classItem = resolveAssignedClass(classId, classes);
@@ -1509,17 +1838,38 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
                     </div>
                   </div>
 
-                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pt-4 border-t border-gray-200 mt-auto">
+                  <div className="flex flex-col gap-2 pt-4 border-t border-gray-200 mt-auto shrink-0">
                     <Button
                       size="sm"
-                      className="bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl px-4"
+                      className="w-full sm:w-auto bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl px-4"
                       onClick={() => openProductAssignDialog(teacher)}
                       title="Edit classes, levels, and subjects for this teacher"
                     >
                       <Layers className="w-4 h-4 mr-2" />
                       Edit subjects &amp; products
                     </Button>
-                    <div className="flex items-center space-x-2">
+                    {schoolHasAbacus ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="w-full sm:w-auto border-amber-200 text-amber-900 hover:bg-amber-50 rounded-xl"
+                        onClick={() => void openAbacusStudentsAssign(teacher)}
+                        title="Assign Abacus students to this teacher"
+                      >
+                        <Users className="w-4 h-4 mr-2" />
+                        Assign Abacus students
+                      </Button>
+                    ) : null}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="border-slate-200 text-slate-700 hover:bg-slate-50 rounded-xl"
+                        onClick={() => openEditTeacher(teacher)}
+                        title="Edit teacher details"
+                      >
+                        <Pencil className="w-3 h-3 sm:w-4 sm:h-4" />
+                      </Button>
                       <Button
                         size="sm"
                         variant="outline"
@@ -1529,10 +1879,19 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
                       >
                         <BookMarked className="w-3 h-3 sm:w-4 sm:h-4" />
                       </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="border-amber-200 text-amber-800 hover:bg-amber-50 rounded-xl"
+                        onClick={() => handleResetTeacherPassword(teacher.id, teacher.fullName)}
+                        title="Reset password"
+                      >
+                        <KeyRound className="w-3 h-3 sm:w-4 sm:h-4" />
+                      </Button>
                       <Button 
                         size="sm" 
-                        variant="outline" 
-                        className="border-red-200 text-red-700 hover:bg-red-50 rounded-xl"
+                        variant="destructive" 
+                        className="rounded-xl"
                         onClick={() => handleDeleteTeacher(teacher.id, teacher.fullName)}
                         title="Delete teacher"
                       >
@@ -1601,6 +1960,247 @@ Jane Smith,jane.smith@school.edu,TeacherPass2,1234567891,Science,MSc in Chemistr
                 </Button>
               </div>
             </form>
+          </DialogContent>
+        </Dialog>
+
+        <AbacusAssignStudentsDialog
+          open={abacusStudentsOpen}
+          onOpenChange={(next) => {
+            setAbacusStudentsOpen(next);
+            if (!next) {
+              setAbacusStudentsTeacherId(null);
+              setAbacusStudentsTeacherName('');
+              setAbacusStudentsCeiling('');
+            }
+          }}
+          abacusTeacherId={abacusStudentsTeacherId}
+          teacherName={abacusStudentsTeacherName}
+          teacherCeilingLabel={abacusStudentsCeiling || undefined}
+        />
+
+        <Dialog open={isEditDialogOpen} onOpenChange={setIsEditDialogOpen}>
+          <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto bg-gradient-to-b from-white to-slate-50/80 border-slate-200 rounded-2xl">
+            <DialogHeader className="border-b border-slate-100 pb-3">
+              <DialogTitle className="text-xl font-bold bg-gradient-to-r from-emerald-700 to-teal-600 bg-clip-text text-transparent">
+                Edit teacher
+              </DialogTitle>
+              <DialogDescription className="text-slate-600 text-sm">
+                Update login details, password, product assignments, and profile fields in one place.
+              </DialogDescription>
+            </DialogHeader>
+            {editingTeacher ? (
+              <form onSubmit={handleEditTeacher} className="space-y-4 pt-2">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <Label htmlFor="edit-fullName">Full name</Label>
+                    <Input
+                      id="edit-fullName"
+                      value={editingTeacher.fullName}
+                      onChange={(e) =>
+                        setEditingTeacher({ ...editingTeacher, fullName: e.target.value })
+                      }
+                      required
+                      className="rounded-xl"
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="edit-username">Username</Label>
+                    <Input
+                      id="edit-username"
+                      value={editingTeacher.username || ''}
+                      onChange={(e) =>
+                        setEditingTeacher({ ...editingTeacher, username: e.target.value })
+                      }
+                      className="rounded-xl font-mono"
+                      required
+                      autoComplete="off"
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="edit-phone">Phone (10 digits, optional)</Label>
+                    <Input
+                      id="edit-phone"
+                      type="tel"
+                      maxLength={10}
+                      value={editingTeacher.phone || ''}
+                      onChange={(e) =>
+                        setEditingTeacher({
+                          ...editingTeacher,
+                          phone: formatPhoneInputValue(e.target.value),
+                        })
+                      }
+                      className="rounded-xl"
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="edit-department">Department / product</Label>
+                    {schoolLicenseRows.length > 0 ? (
+                      <Select
+                        value={editingTeacher.department || undefined}
+                        onValueChange={(value) =>
+                          setEditingTeacher({ ...editingTeacher, department: value })
+                        }
+                      >
+                        <SelectTrigger id="edit-department" className="rounded-xl">
+                          <SelectValue placeholder="Select product name" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {schoolLicenseRows.map((row) => {
+                            const name = productLabel(row.productCode, catalogProducts);
+                            return (
+                              <SelectItem key={row.productCode} value={name}>
+                                {name}
+                              </SelectItem>
+                            );
+                          })}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <Input
+                        id="edit-department"
+                        value={editingTeacher.department || ''}
+                        onChange={(e) =>
+                          setEditingTeacher({ ...editingTeacher, department: e.target.value })
+                        }
+                        className="rounded-xl"
+                      />
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <Label htmlFor="edit-password">New password</Label>
+                  <div className="relative">
+                    <Input
+                      id="edit-password"
+                      type={showEditPassword ? 'text' : 'password'}
+                      value={editPassword}
+                      onChange={(e) => setEditPassword(e.target.value)}
+                      className="rounded-xl pr-10"
+                      placeholder="Leave blank to keep current password"
+                      autoComplete="new-password"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowEditPassword((prev) => !prev)}
+                      className="absolute right-3 top-1/2 z-10 -translate-y-1/2 text-gray-400 hover:text-orange-600"
+                      aria-label={showEditPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showEditPassword ? (
+                        <EyeOff className="h-4 w-4" />
+                      ) : (
+                        <Eye className="h-4 w-4" />
+                      )}
+                    </button>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-500">Minimum 6 characters when changing password.</p>
+                </div>
+                <div>
+                  <Label htmlFor="edit-qualifications">Qualifications</Label>
+                  <Textarea
+                    id="edit-qualifications"
+                    value={editingTeacher.qualifications || ''}
+                    onChange={(e) =>
+                      setEditingTeacher({ ...editingTeacher, qualifications: e.target.value })
+                    }
+                    className="rounded-xl min-h-[80px]"
+                  />
+                </div>
+                {schoolAdminId ? (
+                  <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">
+                    <Label className="text-slate-800 font-semibold mb-1 block">
+                      Assigned products
+                    </Label>
+                    <p className="text-xs text-slate-500 mb-3">
+                      Products, classes, and subjects this teacher can access.
+                    </p>
+                    {loadingLicenses ? (
+                      <div className="flex items-center gap-2 text-sm text-slate-600 py-6 justify-center">
+                        <Loader2 className="h-4 w-4 animate-spin text-emerald-600" />
+                        Loading school products…
+                      </div>
+                    ) : schoolLicenseRows.length === 0 ? (
+                      <p className="text-sm text-slate-600">
+                        No licensed products for this school yet.
+                      </p>
+                    ) : (
+                      <TeacherProductAssignmentEditor
+                        rows={editProductRows}
+                        onChange={setEditProductRows}
+                        catalogProducts={catalogProducts}
+                        schoolAssignments={schoolLicenseRows}
+                      />
+                    )}
+                  </div>
+                ) : null}
+                {schoolHasAbacus ? (
+                  <>
+                    {editTeacherAbacusEnabled && !editHadAbacusProfile ? (
+                      <p className="text-xs text-slate-600 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2">
+                        This teacher does not have Abacus access yet. Enter a new password (min 6
+                        characters) below to create it, or save to sync using their existing LMS
+                        password.
+                      </p>
+                    ) : null}
+                    <AbacusAccessPanel
+                      enabled={editTeacherAbacusEnabled}
+                      onEnabledChange={setEditTeacherAbacusEnabled}
+                      catalog={abacusCatalog}
+                      category={editTeacherAbacus.category}
+                      level={editTeacherAbacus.level}
+                      onCategoryChange={(value) =>
+                        setEditTeacherAbacus((prev) => ({ ...prev, category: value, level: '' }))
+                      }
+                      onLevelChange={(value) =>
+                        setEditTeacherAbacus((prev) => ({ ...prev, level: value }))
+                      }
+                      fieldClass="border-slate-200 focus:border-emerald-500 focus:ring-emerald-500/20 rounded-xl bg-white"
+                      levelLabel="Level (ceiling)"
+                    />
+                  </>
+                ) : null}
+                <div className="flex items-center gap-2">
+                  <input
+                    id="edit-isActive"
+                    type="checkbox"
+                    checked={editingTeacher.isActive !== false}
+                    onChange={(e) =>
+                      setEditingTeacher({ ...editingTeacher, isActive: e.target.checked })
+                    }
+                    className="rounded border-slate-300"
+                  />
+                  <Label htmlFor="edit-isActive" className="font-normal">
+                    Active account
+                  </Label>
+                </div>
+                <div className="flex justify-end gap-2 pt-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => {
+                      setIsEditDialogOpen(false);
+                      setEditingTeacher(null);
+                      setEditPassword('');
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    disabled={savingEdit}
+                    className="bg-gradient-to-r from-emerald-600 to-teal-600 text-white rounded-xl"
+                  >
+                    {savingEdit ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        Saving…
+                      </>
+                    ) : (
+                      'Save changes'
+                    )}
+                  </Button>
+                </div>
+              </form>
+            ) : null}
           </DialogContent>
         </Dialog>
 

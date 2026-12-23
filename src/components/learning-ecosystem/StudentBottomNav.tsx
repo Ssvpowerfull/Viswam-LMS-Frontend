@@ -1,11 +1,12 @@
 import { Link, useLocation } from "wouter";
-import { Home, BookOpen, Play, User } from "lucide-react";
+import { Home, GraduationCap, User } from "lucide-react";
 import { useViswamNativeShell } from "@/hooks/use-viswam-native-shell";
+import { isDesktopApp } from "@/lib/is-desktop-app";
+import { MY_PROGRAMS_LABEL } from "@/lib/desktop/paths-navigation";
 
 const NAV = [
   { path: "/dashboard", label: "Home", icon: Home },
-  { path: "/learning-paths", label: "Learn", icon: BookOpen },
-  { path: "/edu-ott", label: "OTT", icon: Play },
+  { path: "/learning-paths", label: MY_PROGRAMS_LABEL, icon: GraduationCap },
   { path: "/profile", label: "Profile", icon: User },
 ] as const;
 
@@ -13,7 +14,7 @@ export function StudentBottomNav() {
   const [location] = useLocation();
   const nativeShell = useViswamNativeShell();
 
-  if (nativeShell) return null;
+  if (nativeShell || isDesktopApp()) return null;
 
   return (
     <nav className="eco-bottom-nav md:hidden" aria-label="Student navigation">

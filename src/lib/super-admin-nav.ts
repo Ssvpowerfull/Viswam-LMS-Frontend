@@ -9,13 +9,18 @@ const RESTORABLE_VIEWS: SuperAdminView[] = [
   "subjects-and-content",
   "subjects",
   "viswam-ott",
+  "viswam-ott-access",
   "calendar",
   "periods",
-  "abacus",
   "analytics",
   "student-analytics",
   "subscriptions",
+  "operators",
   "settings",
+  "exams",
+  "omr-assessments",
+  "daily-dose",
+  "home-banners",
 ];
 
 export function isRestorableSuperAdminView(view: string): view is SuperAdminView {

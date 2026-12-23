@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { motion } from 'framer-motion';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -10,7 +10,16 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { API_BASE_URL } from '@/lib/api-config';
 import { schoolAdminApiUrl } from '@/lib/school-admin-api';
-import { fetchAdminProductWorkspace, fetchClassCapacity, productLabel } from '@/lib/products';
+import { downloadStudentCsvTemplate, uploadStudentsCsv } from '@/lib/student-csv';
+import {
+  bulkStudentAction,
+  downloadGeneratedStudentsCsv,
+  generateStudentLogins,
+  type GenerationMode,
+} from '@/lib/student-generate';
+import { fetchAdminProductWorkspace, fetchClassCapacity, productLabel, classLicensedInAssignment } from '@/lib/products';
+import type { Product, SchoolProductAssignment } from '@/lib/products';
+import { TeacherProductAssignmentEditor, teacherRowsFromApi, teacherAssignmentsToApi, type TeacherProductRow, type TeacherProductApi } from './TeacherProductAssignmentEditor';
 import { useToast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 import {
@@ -25,10 +34,24 @@ import {
   SWS_STUDENT_CARD,
   SWS_AVATAR,
   SWS_DIALOG,
+  SWS_DIALOG_FORM,
   SWS_SEGMENT_ACTIVE,
   SWS_SEGMENT_IDLE,
 } from '@/components/admin/school-workspace-styles';
 import { SuperAdminEmptyState } from '@/components/super-admin/premium';
+import {
+  AbacusCategoryLevelFields,
+  schoolProductCodesIncludeAbacus,
+  isAbacusProductRef,
+} from '@/components/admin/AbacusCategoryLevelFields';
+import { AbacusAccessPanel } from '@/components/admin/AbacusAccessPanel';
+import {
+  fetchAbacusCatalog,
+  fetchAbacusSchoolByLmsAdmin,
+  fetchAbacusStudents,
+  type AbacusCategory,
+  type AbacusSchool,
+} from '@/lib/abacus-api';
 
 const STUDENT_FORM_FIELD_CLASS = SWS_FIELD;
 import { 
@@ -55,19 +78,31 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  KeyRound,
+  Zap,
+  Printer,
 } from 'lucide-react';
 interface Student {
+  studentProductAssignments?: TeacherProductApi[];
+  licensedProductCode?: string;
   id: string;
   name: string;
+  username: string;
   email: string;
   classNumber: string;
   /** Section from linked class (CSV / manual add), e.g. A, B */
   section?: string;
+  rollNumber?: string;
   phone?: string;
   status: 'active' | 'inactive';
   createdAt: string;
   lastLogin?: string;
   assignedClass?: string;
+  registrationNumber?: string;
+  firstLogin?: boolean;
+  profileCompleted?: boolean;
+  temporaryPassword?: boolean;
+  generatedAt?: string | null;
 }
 
 const normalizeClassNumberForDisplay = (value: unknown): string => {
@@ -81,9 +116,11 @@ const normalizeClassNumberForDisplay = (value: unknown): string => {
 
 type UserManagementProps = {
   schoolAdminId?: string;
+  /** Desktop native shell — match mobile school workspace layout. */
+  mobileParity?: boolean;
 };
 
-const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
+const UserManagement = ({ schoolAdminId, mobileParity = false }: UserManagementProps = {}) => {
   const adminApi = (path: string) => schoolAdminApiUrl(path, schoolAdminId);
   const { toast } = useToast();
   const [students, setStudents] = useState<Student[]>([]);
@@ -93,23 +130,38 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
   const [isDeleteAllDialogOpen, setIsDeleteAllDialogOpen] = useState(false);
   const [selectedClassFilter, setSelectedClassFilter] = useState<string>('all');
   const [selectedSectionFilter, setSelectedSectionFilter] = useState<string>('all');
-  const [studentViewMode, setStudentViewMode] = useState<'all' | 'class-wise'>('class-wise');
+  const [studentViewMode, setStudentViewMode] = useState<'all' | 'class-wise'>('all');
   const [collapsedClasses, setCollapsedClasses] = useState<Record<string, boolean>>({});
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const [deleteAllConfirmStep, setDeleteAllConfirmStep] = useState(1);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [schoolProducts, setSchoolProducts] = useState<{ code: string; name: string }[]>([]);
+  const [schoolProducts, setSchoolProducts] = useState<Product[]>([]);
+  const [productWorkspace, setProductWorkspace] = useState<{
+    admin?: { productCodes?: string[]; primaryProductCode?: string; productAssignments?: SchoolProductAssignment[] };
+    products?: Product[];
+  } | null>(null);
+  const [newProductRows, setNewProductRows] = useState<TeacherProductRow[]>([]);
+  const [editProductRows, setEditProductRows] = useState<TeacherProductRow[]>([]);
+  const schoolAssignments = productWorkspace?.admin?.productAssignments || [];
+  const [abacusCatalog, setAbacusCatalog] = useState<AbacusCategory[]>([]);
+  const [abacusSchool, setAbacusSchool] = useState<AbacusSchool | null>(null);
   const [capacityHint, setCapacityHint] = useState('');
+  const [enrollmentBlocked, setEnrollmentBlocked] = useState<'unlicensed' | 'full' | null>(null);
   const [newStudent, setNewStudent] = useState({
     name: '',
+    username: '',
     email: '',
     classNumber: '',
     section: 'A',
+    rollNumber: '',
     phone: '',
     password: '',
     productCode: '',
+    abacusEnabled: false,
+    abacusCategory: '',
+    abacusLevel: '',
   });
   const [showNewStudentPassword, setShowNewStudentPassword] = useState(false);
   const [isAssignClassDialogOpen, setIsAssignClassDialogOpen] = useState(false);
@@ -119,62 +171,205 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
   const [selectedStudentForEdit, setSelectedStudentForEdit] = useState<Student | null>(null);
   const [editStudent, setEditStudent] = useState({
     name: '',
+    username: '',
     email: '',
     classNumber: '',
+    rollNumber: '',
     phone: '',
-    isActive: true
+    isActive: true,
+    abacusEnabled: false,
+    hadAbacusProfile: false,
+    abacusCategory: '',
+    abacusLevel: '',
+    abacusPassword: '',
   });
+  const [genClassNumber, setGenClassNumber] = useState('');
+  const [genMode, setGenMode] = useState<GenerationMode>('count');
+  const [genCount, setGenCount] = useState(15);
+  const [genAbacusCategory, setGenAbacusCategory] = useState('');
+  const [genAbacusLevel, setGenAbacusLevel] = useState('');
+  const [genCapacityRemaining, setGenCapacityRemaining] = useState<number | null>(null);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [selectedStudentIds, setSelectedStudentIds] = useState<string[]>([]);
+  const [bulkLoading, setBulkLoading] = useState(false);
+  const printRef = useRef<HTMLDivElement>(null);
+
+  const genClassOptions = useMemo(() => {
+    return availableClasses.map((c) => ({
+      id: String(c._id || c.id),
+      label: `Class ${c.classNumber}${c.section ? `-${c.section}` : ''}`,
+      classNumber: String(c.classNumber || '').trim(),
+      section: String(c.section || 'A').trim() || 'A',
+      productCode: c.productCode,
+    }));
+  }, [availableClasses]);
+
+  const genClassNumberOptions = useMemo(() => {
+    const nums = Array.from(new Set(genClassOptions.map((c) => c.classNumber).filter(Boolean)));
+    return nums.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  }, [genClassOptions]);
+
+  const genClassId = useMemo(() => {
+    if (!genClassNumber) return '';
+    const match = genClassOptions.find((c) => c.classNumber === genClassNumber);
+    return match?.id || '';
+  }, [genClassNumber, genClassOptions]);
+
+
+
+  useEffect(() => {
+    if (isAddDialogOpen) setNewProductRows(teacherRowsFromApi(undefined, productWorkspace?.admin?.productAssignments || [], schoolProducts));
+  }, [isAddDialogOpen, productWorkspace, schoolProducts]);
+
+  useEffect(() => {
+    const rows = teacherAssignmentsToApi(newProductRows);
+    const code = rows.find((r) => r.classLicenses.some((s) => s.classNumber === newStudent.classNumber.trim()))?.productCode || rows[0]?.productCode || '';
+    setNewStudent((s) => s.productCode === code ? s : { ...s, productCode: code });
+  }, [newProductRows, newStudent.classNumber]);
 
   useEffect(() => {
     fetchStudents();
     fetchClasses();
     fetchAdminProductWorkspace(schoolAdminId).then((w) => {
+      setProductWorkspace(w);
       if (w?.products?.length) {
         setSchoolProducts(w.products);
         const code = w.admin.primaryProductCode || w.products[0].code;
         setNewStudent((s) => ({ ...s, productCode: s.productCode || code }));
       }
     });
+    if (!schoolAdminId) {
+      setAbacusCatalog([]);
+      setAbacusSchool(null);
+      return;
+    }
+    Promise.all([fetchAbacusCatalog(), fetchAbacusSchoolByLmsAdmin(schoolAdminId)])
+      .then(([catalog, linked]) => {
+        setAbacusCatalog(catalog);
+        setAbacusSchool(linked);
+        if (linked?.category) {
+          setGenAbacusCategory((prev) => prev || linked.category || '');
+        }
+        if (linked?.level) {
+          setGenAbacusLevel((prev) => prev || linked.level || '');
+        }
+      })
+      .catch(() => {
+        setAbacusCatalog([]);
+        setAbacusSchool(null);
+      });
   }, [schoolAdminId]);
+
+  useEffect(() => {
+    if (!schoolAdminId) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') fetchStudents();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') fetchStudents();
+    }, 30000);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      clearInterval(interval);
+    };
+  }, [schoolAdminId]);
+
+  useEffect(() => {
+    if (!genClassId || !schoolAdminId) {
+      setGenCapacityRemaining(null);
+      return;
+    }
+    const classItem = availableClasses.find((c) => String(c._id || c.id) === genClassId);
+    const productCode =
+      classItem?.productCode ||
+      productWorkspace?.admin?.primaryProductCode ||
+      schoolProducts[0]?.code;
+    if (!productCode) return;
+    fetchClassCapacity(genClassId, productCode, schoolAdminId).then((cap) => {
+      setGenCapacityRemaining(typeof cap?.remaining === 'number' ? cap.remaining : null);
+    });
+  }, [genClassId, schoolAdminId, availableClasses, productWorkspace, schoolProducts]);
+
+  const schoolHasAbacus = useMemo(() => {
+    const codes = [
+      ...schoolProducts.map((p) => p.code),
+      ...(productWorkspace?.admin?.productCodes || []),
+    ];
+    return schoolProductCodesIncludeAbacus(codes, schoolProducts);
+  }, [schoolProducts, productWorkspace]);
+
+  const newStudentUsesAbacusProduct = useMemo(
+    () => isAbacusProductRef(newStudent.productCode, schoolProducts),
+    [newStudent.productCode, schoolProducts],
+  );
 
   useEffect(() => {
     if (!isAddDialogOpen) {
       setCapacityHint('');
+      setEnrollmentBlocked(null);
       return;
     }
     const cn = newStudent.classNumber?.trim();
     const productCode = newStudent.productCode?.trim();
     if (!cn || !productCode) {
       setCapacityHint('');
+      setEnrollmentBlocked(null);
       return;
     }
+
+    const assignments = productWorkspace?.admin?.productAssignments || [];
+    const assignment = assignments.find(
+      (a) =>
+        String(a.productCode || '').toUpperCase() === productCode.toUpperCase() &&
+        classLicensedInAssignment(a, cn),
+    );
+    if (assignments.length && !assignment) {
+      const isAbacus = isAbacusProductRef(productCode, schoolProducts);
+      setCapacityHint(
+        isAbacus
+          ? `Level ${cn} is outside the licensed Abacus range for this school. Use a licensed level (e.g. 1, 2, 3) or contact platform admin.`
+          : 'This class is outside the licensed range for the selected book. Contact platform admin.',
+      );
+      setEnrollmentBlocked('unlicensed');
+      return;
+    }
+
     const match = availableClasses.find((c) => String(c.classNumber) === cn);
     const classId = match?._id || match?.id;
     if (!classId) {
       setCapacityHint(
         'Class will be created on save. Ensure super admin licensed this class range for the selected product.',
       );
+      setEnrollmentBlocked(null);
       return;
     }
     let cancelled = false;
-    fetchClassCapacity(String(classId), productCode).then((cap) => {
+    fetchClassCapacity(String(classId), productCode, schoolAdminId).then((cap) => {
       if (cancelled) return;
       if (!cap) {
         setCapacityHint('');
+        setEnrollmentBlocked(null);
         return;
       }
       if (!cap.licensed) {
+        const isAbacus = isAbacusProductRef(productCode, schoolProducts);
         setCapacityHint(
-          'This class is outside the licensed range for the selected book. Contact platform admin.',
+          isAbacus
+            ? `Level ${cn} is outside the licensed Abacus range for this school. Use a licensed level or contact platform admin.`
+            : 'This class is outside the licensed range for the selected book. Contact platform admin.',
         );
+        setEnrollmentBlocked('unlicensed');
       } else if (cap.isFull) {
         setCapacityHint(
           `Student limit reached for this class (${cap.currentCount}/${cap.maxStrength} students).`,
         );
+        setEnrollmentBlocked('full');
       } else {
         setCapacityHint(
           `${cap.remaining} of ${cap.maxStrength} students remaining in this class.`,
         );
+        setEnrollmentBlocked(null);
       }
     });
     return () => {
@@ -185,6 +380,9 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
     newStudent.classNumber,
     newStudent.productCode,
     availableClasses,
+    productWorkspace,
+    schoolProducts,
+    schoolAdminId,
   ]);
 
   const fetchClasses = async () => {
@@ -233,60 +431,61 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
       
       // Map backend data to frontend format
       const mappedStudents = data.map((user: any) => ({
+        studentProductAssignments: user.studentProductAssignments,
+        licensedProductCode: user.licensedProductCode,
         id: user._id || user.id,
         name: user.fullName || user.name || 'Unknown Student',
+        username: user.username || '',
         email: user.email || '',
         classNumber: normalizeClassNumberForDisplay(user.classNumber),
         section:
           user.assignedClass?.section ||
           (typeof user.assignedClass === 'object' ? user.assignedClass?.section : '') ||
           '',
+        rollNumber: user.rollNumber || '',
         phone: user.phone || '',
         status: (user.isActive ? 'active' : 'inactive') as 'active' | 'inactive',
         createdAt: user.createdAt || new Date().toISOString(),
         lastLogin: user.lastLogin || null,
-        assignedClass: user.assignedClass?._id || user.assignedClass || null
+        assignedClass: user.assignedClass?._id || user.assignedClass || null,
+        registrationNumber: user.registrationNumber || '',
+        firstLogin: user.firstLogin === true,
+        profileCompleted: user.profileCompleted === true,
+        temporaryPassword: user.temporaryPassword === true,
+        generatedAt: user.generatedAt || null,
       }));
       
       setStudents(mappedStudents);
     } catch (error) {
       console.error('Failed to fetch students:', error);
-      // Set mock data for development
-      setStudents([
-        {
-          id: '1',
-          name: 'John Doe',
-          email: 'john.doe@example.com',
-          classNumber: '10A',
-          phone: '+1234567890',
-          status: 'active',
-          createdAt: new Date().toISOString(),
-          lastLogin: new Date().toISOString()
-        },
-        {
-          id: '2',
-          name: 'Jane Smith',
-          email: 'jane.smith@example.com',
-          classNumber: '12B',
-          phone: '+1234567891',
-          status: 'active',
-          createdAt: new Date().toISOString(),
-          lastLogin: new Date().toISOString()
-        }
-      ]);
+      setStudents([]);
+      toast({ title: 'Could not load students', description: 'Refresh and try again.', variant: 'destructive' });
     }
   };
 
   const handleAddStudent = async (e: React.FormEvent) => {
     e.preventDefault();
+    const productAssignments = teacherAssignmentsToApi(newProductRows);
+    if (!productAssignments.length) {
+      toast({ title: 'Assign a product', description: 'Select at least one product and class/level for this student.', variant: 'destructive' });
+      return;
+    }
     
     // Validate required fields
-    if (!newStudent.name || !newStudent.email || !newStudent.classNumber) {
-      alert('Please fill in Full Name, Email, Class Number, and Section.');
+    if (!newStudent.name || !newStudent.username || !newStudent.classNumber) {
+      alert('Please fill in Full Name, Username, and Class Number.');
       return;
     }
     if (!newStudent.password.trim() || newStudent.password.trim().length < 6) {
       alert('Password is required and must be at least 6 characters.');
+      return;
+    }
+    if (schoolHasAbacus && newStudent.abacusEnabled && (!newStudent.abacusCategory || !newStudent.abacusLevel)) {
+      alert('Select Abacus category and level when Abacus access is on.');
+      return;
+    }
+    if (enrollmentBlocked === 'unlicensed' || enrollmentBlocked === 'full') {
+      alert(capacityHint || 'Cannot add student with the current class and product selection.');
       return;
     }
 
@@ -300,12 +499,25 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
           },
         body: JSON.stringify({
           fullName: newStudent.name.trim(),
-          email: newStudent.email.trim(),
+          username: newStudent.username.trim(),
+          ...(newStudent.email.trim()
+            ? { email: newStudent.email.trim().toLowerCase() }
+            : {}),
           classNumber: newStudent.classNumber.trim(),
           section: 'A',
+          ...(newStudent.rollNumber.trim() ? { rollNumber: newStudent.rollNumber.trim() } : {}),
           phone: newStudent.phone.trim(),
           password: newStudent.password.trim(),
           productCode: newStudent.productCode,
+          productAssignments,
+          ...(schoolHasAbacus
+            ? {
+                abacusEnabled: newStudent.abacusEnabled,
+                ...(newStudent.abacusEnabled
+                  ? { category: newStudent.abacusCategory, level: newStudent.abacusLevel }
+                  : {}),
+              }
+            : {}),
         })
       });
 
@@ -320,18 +532,28 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
       }
       
       if (response.ok && (responseData.success === true || responseData.success === undefined)) {
+        const createdClassNumber = newStudent.classNumber.trim();
         // Reset form and close dialog
         setNewStudent({
           name: '',
+          username: '',
           email: '',
           classNumber: '',
           section: 'A',
+          rollNumber: '',
           phone: '',
           password: '',
           productCode: schoolProducts[0]?.code || '',
+          abacusEnabled: false,
+          abacusCategory: abacusSchool?.category || '',
+          abacusLevel: abacusSchool?.level || '',
         });
         setShowNewStudentPassword(false);
         setIsAddDialogOpen(false);
+        setStudentViewMode('all');
+        if (createdClassNumber) {
+          setCollapsedClasses((prev) => ({ ...prev, [createdClassNumber]: false }));
+        }
         fetchStudents();
         fetchClasses();
         alert('Student added successfully with the password you entered.');
@@ -348,128 +570,193 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
   };
 
   const handleCSVUpload = async (file: File) => {
-    if (isUploading) return; // Prevent multiple uploads
-    
+    if (isUploading) return;
+
     setIsUploading(true);
-    const formData = new FormData();
-    formData.append('file', file);
-    
-    console.log('Uploading file:', file.name, file.size, 'bytes');
-      console.log('API Base URL:', API_BASE_URL);
-      console.log('Upload endpoint:', `${adminApi('')}/students/upload`);
-    
     try {
-      const token = localStorage.getItem('authToken');
-      if (!token) {
-        alert('You are not authenticated. Please log in again.');
-        setIsUploading(false);
-        return;
+      const result = await uploadStudentsCsv(file, schoolAdminId);
+      if (!result.ok) {
+        throw new Error(result.message || 'Upload failed');
       }
 
-      // Test connection first
-      try {
-        const healthCheck = await fetch(`${API_BASE_URL}/api/health`, {
-          method: 'GET',
-          headers: {
-            'Authorization': `Bearer ${token}`,
-          }
-        });
-        console.log('Health check response:', healthCheck.status);
-      } catch (healthError) {
-        console.warn('Health check failed, but continuing with upload:', healthError);
+      setIsUploadDialogOpen(false);
+      setSelectedFile(null);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+      fetchStudents();
+      fetchClasses();
+
+      const data = result.data;
+      let description =
+        data?.message ||
+        `Created ${data?.createdUsers?.length || 0} student(s) with the passwords from your CSV.`;
+
+      if (data?.classesCreated && data.classesCreated > 0) {
+        description += ` Linked ${data.classesCreated} class section(s).`;
       }
 
-      // Check if API_BASE_URL is accessible
-      console.log('Making request to:', `${adminApi('')}/students/upload`);
-      
-      const response = await fetch(`${adminApi('')}/students/upload`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          // Don't set Content-Type for FormData - browser will set it with boundary
-        },
-        body: formData
-      });
-      
-      console.log('Upload response status:', response.status);
-      console.log('Upload response headers:', Object.fromEntries(response.headers.entries()));
-
-      if (response.ok) {
-        const result = await response.json();
-        setIsUploadDialogOpen(false);
-        setSelectedFile(null);
-        if (fileInputRef.current) {
-          fileInputRef.current.value = '';
-        }
-        fetchStudents();
-        
-        // Show detailed results
-        let description =
-          result.message ||
-          `Created ${result.createdUsers?.length || 0} student(s) with the passwords from your CSV.`;
-
-        if (result.classesCreated && result.classesCreated > 0) {
-          description += ` Linked ${result.classesCreated} class section(s).`;
-        }
-        
-        if (result.errors && result.errors.length > 0) {
-          description += `\n\nSome errors occurred:\n${result.errors.slice(0, 5).join('\n')}${result.errors.length > 5 ? `\n...and ${result.errors.length - 5} more` : ''}`;
-        }
-        
-        toast({
-          title: 'CSV Upload Successful',
-          description: description,
-          variant: result.errors && result.errors.length > 0 ? 'default' : 'default'
-        });
-      } else {
-        let errorData;
-        try {
-          const text = await response.text();
-          console.log('Error response text:', text);
-          errorData = JSON.parse(text);
-        } catch (e) {
-          errorData = { 
-            message: `Server error (${response.status}): ${response.statusText}`,
-            hint: 'The server returned an error. Please check the console for details.'
-          };
-        }
-        
-        const errorMessage = errorData.message || 'Unknown error';
-        const errorHint = errorData.hint || '';
-        
-        toast({
-          title: 'CSV Upload Failed',
-          description: `${errorMessage}${errorHint ? `\n\n${errorHint}` : ''}`,
-          variant: 'destructive'
-        });
+      if (data?.errors && data.errors.length > 0) {
+        description += `\n\nSome errors occurred:\n${data.errors.slice(0, 5).join('\n')}${data.errors.length > 5 ? `\n...and ${data.errors.length - 5} more` : ''}`;
       }
-    } catch (error) {
-      console.error('Failed to upload CSV:', error);
-      console.error('Error details:', {
-        name: error instanceof Error ? error.name : 'Unknown',
-        message: error instanceof Error ? error.message : String(error),
-        stack: error instanceof Error ? error.stack : undefined
-      });
-      
-      let errorMessage = 'Network error';
-      let description = 'Please check your connection and try again.';
-      
-      if (error instanceof TypeError && error.message.includes('fetch')) {
-        errorMessage = 'Cannot connect to server';
-        description = `Cannot connect to ${API_BASE_URL}. Please check:\n1. The backend server is running\n2. The API_BASE_URL is correct\n3. CORS is properly configured`;
-      } else if (error instanceof Error) {
-        errorMessage = error.message;
-        description =
-          'Please check:\n1. Book products and class copy counts are set under Products\n2. The CSV file format is correct\n3. Your internet connection is stable';
-      }
-      
+
       toast({
-        title: 'CSV Upload Failed',
-        description: description,
-        variant: 'destructive'
+        title: 'CSV upload complete',
+        description,
+      });
+    } catch (error: unknown) {
+      const errorMsg = error instanceof Error ? error.message : 'Network error. Please try again.';
+      toast({
+        title: 'CSV upload failed',
+        description: errorMsg,
+        variant: 'destructive',
       });
     } finally {
       setIsUploading(false);
+    }
+  };
+
+  const handleGenerateStudentLogins = async () => {
+    if (!genClassId) {
+      toast({ title: 'Select a class', description: 'Choose a class before generating.', variant: 'destructive' });
+      return;
+    }
+    if (genMode === 'count' && (!genCount || genCount < 1)) {
+      toast({ title: 'Invalid count', description: 'Enter at least 1 student.', variant: 'destructive' });
+      return;
+    }
+    if (schoolHasAbacus && (!genAbacusCategory || !genAbacusLevel)) {
+      toast({
+        title: 'Abacus level required',
+        description: 'Select Abacus category and level for generated students.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    setIsGenerating(true);
+    try {
+      const result = await generateStudentLogins({
+        schoolAdminId,
+        classId: genClassId,
+        generationMode: genMode,
+        count: genMode === 'count' ? genCount : undefined,
+        ...(schoolHasAbacus
+          ? {
+              abacusEnabled: true,
+              category: genAbacusCategory,
+              level: genAbacusLevel,
+            }
+          : {}),
+      });
+      if (!result.ok || !result.data) {
+        throw new Error(result.message || 'Generation failed');
+      }
+      downloadGeneratedStudentsCsv(result.data.csv);
+      toast({ title: `${result.data.count} Student Accounts Generated Successfully` });
+      setTimeout(() => toast({ title: 'CSV Download Started' }), 400);
+      setTimeout(() => toast({ title: 'Accounts Ready' }), 800);
+      fetchStudents();
+      fetchClasses();
+    } catch (error: unknown) {
+      toast({
+        title: 'Generation failed',
+        description: error instanceof Error ? error.message : 'Please try again.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const runBulkAction = async (
+    action: Parameters<typeof bulkStudentAction>[0],
+    successTitle: string,
+  ) => {
+    if (!selectedStudentIds.length) {
+      toast({ title: 'No students selected', variant: 'destructive' });
+      return;
+    }
+    setBulkLoading(true);
+    try {
+      const result = await bulkStudentAction(action, selectedStudentIds, schoolAdminId);
+      if (!result.ok) throw new Error(result.message || 'Action failed');
+      if (result.data?.csv) downloadGeneratedStudentsCsv(result.data.csv);
+      toast({ title: successTitle });
+      setSelectedStudentIds([]);
+      fetchStudents();
+    } catch (error: unknown) {
+      toast({
+        title: 'Action failed',
+        description: error instanceof Error ? error.message : 'Please try again.',
+        variant: 'destructive',
+      });
+    } finally {
+      setBulkLoading(false);
+    }
+  };
+
+  const handlePrintCredentials = () => {
+    if (!selectedStudentIds.length) {
+      toast({ title: 'No students selected', variant: 'destructive' });
+      return;
+    }
+    window.print();
+  };
+
+  const toggleStudentSelection = (id: string) => {
+    setSelectedStudentIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
+
+  useEffect(() => {
+    if (!schoolAdminId || genClassNumberOptions.length === 0) return;
+    if (!genClassNumber || !genClassNumberOptions.includes(genClassNumber)) {
+      setGenClassNumber(genClassNumberOptions[0]);
+    }
+  }, [schoolAdminId, genClassNumberOptions, genClassNumber]);
+
+  const handleResetStudentPassword = async (studentId: string, studentName: string) => {
+    const password = window.prompt(
+      `Set a new password for ${studentName} (min 6 characters):`,
+    );
+    if (!password) return;
+    if (password.trim().length < 6) {
+      toast({
+        title: 'Password too short',
+        description: 'Use at least 6 characters.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    try {
+      const response = await fetch(adminApi(`/students/${studentId}/reset-password`), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${localStorage.getItem('authToken')}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ password: password.trim() }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok) {
+        toast({
+          title: 'Password reset',
+          description: `${studentName} can log in with the new password.`,
+        });
+      } else {
+        toast({
+          title: 'Reset failed',
+          description: data.message || 'Could not reset password',
+          variant: 'destructive',
+        });
+      }
+    } catch {
+      toast({
+        title: 'Reset failed',
+        description: 'Network error. Try again.',
+        variant: 'destructive',
+      });
     }
   };
 
@@ -498,14 +785,51 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
     }
   };
 
-  const handleEditStudent = (student: Student) => {
+  const handleEditStudent = async (student: Student) => {
     setSelectedStudentForEdit(student);
+    const assignments = student.studentProductAssignments ?? (student.licensedProductCode ? [{
+      productCode: student.licensedProductCode,
+      classLicenses: [{ classNumber: student.classNumber, subjects: [] }],
+    }] : []);
+    setEditProductRows(teacherRowsFromApi(assignments, schoolAssignments, schoolProducts));
+
+    let abacusCategory = abacusSchool?.category || '';
+    let abacusLevel = abacusSchool?.level || '';
+    let abacusEnabled = false;
+    let hadAbacusProfile = false;
+    if (abacusSchool?.id && student.username) {
+      try {
+        const abacusStudents = await fetchAbacusStudents(abacusSchool.id);
+        const bare = student.username.trim().toLowerCase();
+        const match = abacusStudents.find((row) => {
+          const u = String(row.username || '').trim().toLowerCase();
+          const e = String(row.email || '').trim().toLowerCase();
+          return bare === u || bare === e || e.replace(/@abacus\.com$/, '') === bare;
+        });
+        if (match) {
+          abacusEnabled = true;
+          hadAbacusProfile = true;
+          abacusCategory = match.category || abacusCategory;
+          abacusLevel = match.level || abacusLevel;
+        }
+      } catch {
+        /* keep school defaults */
+      }
+    }
+
     setEditStudent({
       name: student.name || '',
+      username: student.username || '',
       email: student.email || '',
       classNumber: student.classNumber || '',
+      rollNumber: student.rollNumber || '',
       phone: student.phone || '',
-      isActive: student.status === 'active'
+      isActive: student.status === 'active',
+      abacusEnabled,
+      hadAbacusProfile,
+      abacusCategory,
+      abacusLevel,
+      abacusPassword: '',
     });
     setIsEditDialogOpen(true);
   };
@@ -515,11 +839,20 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
     
     if (!selectedStudentForEdit) return;
     
-    if (!editStudent.name || !editStudent.email) {
+    if (!editStudent.name) {
       toast({
         title: 'Error',
-        description: 'Please fill in all required fields: Full Name and Email.',
+        description: 'Please fill in the student full name.',
         variant: 'destructive'
+      });
+      return;
+    }
+
+    if (schoolHasAbacus && editStudent.abacusEnabled && (!editStudent.abacusCategory || !editStudent.abacusLevel)) {
+      toast({
+        title: 'Abacus level required',
+        description: 'Select Abacus category and level when Abacus access is on.',
+        variant: 'destructive',
       });
       return;
     }
@@ -534,9 +867,25 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
         },
         body: JSON.stringify({
           fullName: editStudent.name.trim(),
+          productAssignments: teacherAssignmentsToApi(editProductRows),
           classNumber: editStudent.classNumber.trim(),
+          rollNumber: editStudent.rollNumber.trim(),
           phone: editStudent.phone.trim(),
-          isActive: editStudent.isActive
+          isActive: editStudent.isActive,
+          ...(schoolHasAbacus
+            ? {
+                abacusEnabled: editStudent.abacusEnabled,
+                ...(editStudent.abacusEnabled
+                  ? {
+                      category: editStudent.abacusCategory,
+                      level: editStudent.abacusLevel,
+                      ...(editStudent.abacusPassword.trim().length >= 6
+                        ? { password: editStudent.abacusPassword.trim() }
+                        : {}),
+                    }
+                  : {}),
+              }
+            : {}),
         })
       });
 
@@ -698,6 +1047,7 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
     // Search filter
     const matchesSearch = 
       (student.name || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (student.username || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
       (student.email || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
       (student.classNumber || '').includes(searchTerm);
     
@@ -731,7 +1081,58 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
     setCollapsedSections((prev) => ({ ...prev, [scopeKey]: !(prev[scopeKey] ?? true) }));
   };
 
-  const renderStudentCard = (student: Student, indexKey: string | number) => (
+  const renderStudentCard = (student: Student, indexKey: string | number) => {
+    if (mobileParity) {
+      const isActive = (student.status || 'inactive') === 'active';
+      return (
+        <div
+          key={student.id}
+          className="rounded-xl border border-emerald-100/80 bg-white p-4 shadow-sm"
+        >
+          <h4 className="font-semibold text-[var(--brand-navy)] text-sm">
+            {student.name || 'Unknown Student'}
+          </h4>
+          <p className="text-xs text-slate-600 mt-1 font-mono">{student.username || student.email || '—'}</p>
+          <p className="text-xs text-slate-500 mt-1">
+            Class {student.classNumber || '—'} · {isActive ? 'Active' : 'Inactive'}
+          </p>
+          <div className="flex flex-wrap gap-2 mt-3">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 rounded-lg text-xs"
+              onClick={() => handleEditStudent(student)}
+            >
+              <Edit className="h-3.5 w-3.5 mr-1" />
+              Edit / Products
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 rounded-lg text-xs"
+              onClick={() => handleResetStudentPassword(student.id, student.name || 'Student')}
+            >
+              <KeyRound className="h-3.5 w-3.5 mr-1" />
+              Reset
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 rounded-lg text-xs border-red-200 text-red-700 hover:bg-red-50"
+              onClick={() => handleDeleteStudent(student.id, student.name || 'Student')}
+            >
+              <Trash2 className="h-3.5 w-3.5 mr-1" />
+              Delete
+            </Button>
+          </div>
+        </div>
+      );
+    }
+
+    return (
     <motion.div
       key={student.id}
       initial={{ opacity: 0, y: 10 }}
@@ -741,6 +1142,15 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
     >
       <div className="flex items-start justify-between gap-2 mb-3 min-w-0">
         <div className="flex items-center space-x-3 min-w-0 flex-1">
+          {student.generatedAt ? (
+            <input
+              type="checkbox"
+              className="h-4 w-4 shrink-0 accent-emerald-600"
+              checked={selectedStudentIds.includes(student.id)}
+              onChange={() => toggleStudentSelection(student.id)}
+              aria-label={`Select ${student.name}`}
+            />
+          ) : null}
           <div className="relative">
             <div className={cn(SWS_AVATAR, 'text-xs sm:text-sm')}>
               {(student.name || 'U').charAt(0).toUpperCase()}
@@ -753,11 +1163,63 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
             <h4 className="font-semibold text-[var(--brand-navy)] text-xs sm:text-sm leading-tight truncate">
               {student.name || 'Unknown Student'}
             </h4>
-            <p className="text-slate-600 text-xs truncate">{student.email || 'No email'}</p>
+            <p className="text-slate-600 text-xs truncate font-mono">{student.username || student.email || 'No username'}</p>
+            {student.rollNumber ? (
+              <p className="text-slate-500 text-[10px] truncate font-mono mt-0.5">Roll No: {student.rollNumber}</p>
+            ) : null}
+            {student.registrationNumber ? (
+              <p className="text-slate-500 text-[10px] truncate font-mono mt-0.5">{student.registrationNumber}</p>
+            ) : null}
           </div>
         </div>
-        <Badge className="bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] shrink-0 whitespace-nowrap">
-          {student.classNumber || 'N/A'}
+        <div className="flex flex-col items-end gap-1 shrink-0">
+          <Badge className="bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] whitespace-nowrap">
+            {student.classNumber || 'N/A'}{student.section ? `-${student.section}` : ''}
+          </Badge>
+          {student.generatedAt ? (
+            <Badge variant="outline" className="text-[10px] border-violet-200 text-violet-800 bg-violet-50">
+              Generated
+            </Badge>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-1.5 mb-3">
+        <Badge
+          variant="outline"
+          className={cn(
+            'text-[10px]',
+            student.profileCompleted
+              ? 'border-emerald-200 text-emerald-800 bg-emerald-50'
+              : 'border-amber-200 text-amber-800 bg-amber-50',
+          )}
+        >
+          {student.profileCompleted ? 'Profile Completed' : 'Pending Profile'}
+        </Badge>
+        <Badge
+          variant="outline"
+          className={cn(
+            'text-[10px]',
+            student.temporaryPassword
+              ? 'border-orange-200 text-orange-800 bg-orange-50'
+              : 'border-slate-200 text-slate-700 bg-slate-50',
+          )}
+        >
+          {student.temporaryPassword ? 'Temporary Password' : 'Permanent Password'}
+        </Badge>
+        <Badge variant="outline" className="text-[10px]">
+          First Login: {student.firstLogin ? 'Yes' : 'No'}
+        </Badge>
+        <Badge
+          variant="outline"
+          className={cn(
+            'text-[10px]',
+            student.status === 'active'
+              ? 'border-emerald-200 text-emerald-800'
+              : 'border-red-200 text-red-700',
+          )}
+        >
+          {student.status === 'active' ? 'Active' : 'Disabled'}
         </Badge>
       </div>
 
@@ -782,14 +1244,23 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
             size="sm"
             className="text-emerald-700 hover:text-[var(--brand-navy)] hover:bg-emerald-50 rounded-lg h-9 w-9 sm:h-10 sm:w-10 p-0"
             onClick={() => handleEditStudent(student)}
-            title="Edit Details"
+            title="Edit details and assign products"
           >
             <Edit className="w-4 h-4 sm:w-5 sm:h-5" />
           </Button>
           <Button
             variant="ghost"
             size="sm"
-            className="text-emerald-700 hover:text-red-700 hover:bg-red-50 rounded-lg h-9 w-9 sm:h-10 sm:w-10 p-0"
+            className="text-amber-800 hover:bg-amber-50 rounded-lg h-9 w-9 sm:h-10 sm:w-10 p-0"
+            onClick={() => handleResetStudentPassword(student.id, student.name || 'Student')}
+            title="Reset password"
+          >
+            <KeyRound className="w-4 h-4 sm:w-5 sm:h-5" />
+          </Button>
+          <Button
+            variant="destructive"
+            size="sm"
+            className="rounded-lg h-9 w-9 sm:h-10 sm:w-10 p-0"
             onClick={() => handleDeleteStudent(student.id, student.name || 'Unknown Student')}
             title="Delete"
           >
@@ -811,14 +1282,21 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
         </div>
       </div>
     </motion.div>
-  );
+    );
+  };
 
   return (
     <AdminPageShell
       variant="premium"
       title="Students"
-      description="Add students to licensed classes. Enrollment limits follow your assigned product capacity."
+      embedded={mobileParity}
+      description={
+        mobileParity
+          ? undefined
+          : 'Add students to licensed classes. Enrollment limits follow your assigned product capacity.'
+      }
     >
+      {!mobileParity ? (
       <AdminStatGrid
         variant="premium"
         stats={[
@@ -827,9 +1305,186 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
           { label: 'Classes', value: new Set(students.map((s) => s.classNumber).filter(Boolean)).size, icon: GraduationCap },
         ]}
       />
+      ) : null}
 
         <AdminPanel variant="premium">
           <div className="space-y-4">
+            {schoolAdminId ? (
+            <Card className="border-emerald-200/80 bg-gradient-to-br from-emerald-50/50 to-white shadow-sm">
+              <CardHeader className="pb-3">
+                <CardTitle className="text-base sm:text-lg text-[var(--brand-navy)] flex items-center gap-2">
+                  <Zap className="h-5 w-5 text-emerald-600" />
+                  Quick Student Login Generator
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div className="space-y-2">
+                    <Label>Class</Label>
+                    <Select value={genClassNumber} onValueChange={setGenClassNumber}>
+                      <SelectTrigger className={cn(SWS_FIELD, 'h-10')}>
+                        <SelectValue placeholder="Select class" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {genClassNumberOptions.map((num) => (
+                          <SelectItem key={num} value={num}>
+                            Class {num}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-2">
+                    <Label>Generation Mode</Label>
+                    <Select value={genMode} onValueChange={(v) => setGenMode(v as GenerationMode)}>
+                      <SelectTrigger className={cn(SWS_FIELD, 'h-10')}>
+                        <SelectValue placeholder="Select mode" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="count">Generate by Count</SelectItem>
+                        <SelectItem value="section">Generate by Section</SelectItem>
+                        <SelectItem value="entire_class">Generate Entire Class</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  {genMode === 'count' ? (
+                    <div className="space-y-2">
+                      <Label>Number of Students</Label>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={genCapacityRemaining ?? undefined}
+                        value={genCount}
+                        onChange={(e) => setGenCount(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                        className={cn(SWS_FIELD, 'h-10')}
+                      />
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <Label>Students to generate</Label>
+                      <p className="text-sm text-slate-600 h-10 flex items-center">
+                        {genCapacityRemaining != null
+                          ? `${genCapacityRemaining} remaining slot(s)`
+                          : 'Select a class to see capacity'}
+                      </p>
+                    </div>
+                  )}
+                </div>
+                {genCapacityRemaining != null ? (
+                  <p className="text-xs text-slate-500">
+                    Licensed capacity: {genCapacityRemaining} slot(s) remaining for this class.
+                  </p>
+                ) : null}
+                {schoolHasAbacus ? (
+                  <div className="rounded-lg border border-emerald-100 bg-white/70 p-3 space-y-3">
+                    <p className="text-sm font-medium text-slate-700">
+                      Abacus level for all generated students
+                    </p>
+                    <AbacusCategoryLevelFields
+                      catalog={abacusCatalog}
+                      category={genAbacusCategory}
+                      level={genAbacusLevel}
+                      onCategoryChange={setGenAbacusCategory}
+                      onLevelChange={setGenAbacusLevel}
+                      fieldClass={cn(SWS_FIELD, 'h-10')}
+                      levelLabel="Level (ceiling)"
+                    />
+                  </div>
+                ) : null}
+                <Button
+                  type="button"
+                  className={cn(adminPremiumAccentBtn, 'h-10')}
+                  disabled={
+                    isGenerating ||
+                    !genClassId ||
+                    (schoolHasAbacus && (!genAbacusCategory || !genAbacusLevel))
+                  }
+                  onClick={handleGenerateStudentLogins}
+                >
+                  {isGenerating ? (
+                    <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  ) : (
+                    <Zap className="h-4 w-4 mr-2" />
+                  )}
+                  Generate Student Logins
+                </Button>
+              </CardContent>
+            </Card>
+            ) : null}
+
+            {!mobileParity && schoolAdminId && selectedStudentIds.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/60 p-3">
+                <span className="text-sm font-medium text-slate-700 mr-2">
+                  {selectedStudentIds.length} selected
+                </span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={bulkLoading}
+                  onClick={() => runBulkAction('download-credentials', 'Credentials downloaded')}
+                >
+                  <Download className="h-4 w-4 mr-1" />
+                  Download Credentials
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={bulkLoading}
+                  onClick={() => runBulkAction('reset-temporary-password', 'Temporary passwords reset')}
+                >
+                  <KeyRound className="h-4 w-4 mr-1" />
+                  Reset Temp Password
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={bulkLoading}
+                  onClick={() => runBulkAction('disable', 'Accounts disabled')}
+                >
+                  Disable
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={bulkLoading}
+                  onClick={() => runBulkAction('enable', 'Accounts enabled')}
+                >
+                  Enable
+                </Button>
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  disabled={bulkLoading}
+                  onClick={() => {
+                    if (window.confirm('Delete selected generated accounts? This cannot be undone.')) {
+                      runBulkAction('delete-generated', 'Generated accounts deleted');
+                    }
+                  }}
+                >
+                  <Trash2 className="h-4 w-4 mr-1" />
+                  Delete Generated
+                </Button>
+                <Button size="sm" variant="outline" onClick={handlePrintCredentials}>
+                  <Printer className="h-4 w-4 mr-1" />
+                  Print
+                </Button>
+              </div>
+            ) : null}
+
+            <div ref={printRef} className="hidden print:block">
+              {students
+                .filter((s) => selectedStudentIds.includes(s.id))
+                .map((s) => (
+                  <div key={s.id} className="mb-4 border p-4 break-inside-avoid">
+                    <p className="font-bold">{s.name}</p>
+                    <p>Reg: {s.registrationNumber || '—'}</p>
+                    <p>Username: {s.username}</p>
+                    <p>Class: {s.classNumber}{s.section ? `-${s.section}` : ''}</p>
+                  </div>
+                ))}
+            </div>
+
+            {!mobileParity ? (
             <div className="flex flex-col xl:flex-row xl:items-center gap-4">
               <div className="flex flex-1 flex-wrap items-center gap-3">
                 <Select value={selectedClassFilter} onValueChange={setSelectedClassFilter}>
@@ -851,15 +1506,17 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
               <div className="relative w-full xl:w-[360px] xl:ml-auto">
                 <Search className="absolute left-4 top-1/2 transform -translate-y-1/2 text-gray-500 w-4 h-4 sm:w-5 sm:h-5" />
                 <Input
-                  placeholder="Search students by name, email, or class..."
+                  placeholder="Search students by name, username, or class..."
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
                   className={cn('h-10 pl-10', SWS_FIELD)}
                 />
               </div>
             </div>
+            ) : null}
 
             <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+              {!mobileParity ? (
               <div className="sws-segment inline-flex flex-wrap p-1">
                 {(
                   [
@@ -880,135 +1537,131 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
                   </button>
                 ))}
               </div>
+              ) : null}
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className={cn('flex flex-wrap items-center gap-2', mobileParity && 'w-full flex-col sm:flex-row')}>
             <Dialog open={isUploadDialogOpen} onOpenChange={setIsUploadDialogOpen}>
               <DialogTrigger asChild>
                 <Button variant="outline" className={cn(adminPremiumOutlineBtn, 'h-10')}>
                   <Upload className="w-4 h-4 mr-2" />
-                  Upload CSV
+                  Bulk CSV upload
                 </Button>
               </DialogTrigger>
-                <DialogContent className={cn(SWS_DIALOG, 'max-w-md')}>
+                <DialogContent className={cn(SWS_DIALOG, 'max-w-lg')}>
                   <DialogHeader>
-                    <DialogTitle className="text-lg sm:text-xl font-semibold text-[var(--brand-navy)]">Upload Students CSV</DialogTitle>
+                    <DialogTitle className="text-lg sm:text-xl font-semibold text-[var(--brand-navy)]">
+                      Bulk upload students
+                    </DialogTitle>
                     <DialogDescription className="text-slate-600">
-                      Upload a CSV with student details. Each row must include its own password (min 6 characters) and section.
+                      Download the template, fill one row per student, then upload the CSV or Excel file here.
                     </DialogDescription>
                   </DialogHeader>
-                  <div className="space-y-3 sm:space-y-4 lg:space-y-6">
-                    <div className="border-2 border-dashed border-emerald-300 rounded-xl p-4 sm:p-6 lg:p-8 text-center hover:border-emerald-400 transition-colors bg-emerald-50/80 backdrop-blur-sm">
-                      <FileSpreadsheet className="w-16 h-16 text-emerald-700 mx-auto mb-4" />
-                      <p className="text-slate-800 mb-2 font-medium">Drop your CSV file here</p>
-                      <p className="text-xs sm:text-sm text-slate-600 mb-4">CSV Format (comma-separated):</p>
-                      <div className="bg-white/70 rounded-lg p-4 mb-4 text-left">
-                        <p className="text-xs text-emerald-700 mb-2 font-medium">Required columns:</p>
-                        <p className="text-xs text-slate-600">
-                          name, email, classnumber, section, phone, password (optional: productcode)
-                        </p>
-                        <p className="text-xs text-emerald-700 mt-2 font-medium">Example:</p>
-                        <p className="text-xs text-slate-600">
-                          John Doe, john@email.com, 7, A, 9876543210, MyPass123, MATH_WORKBOOK_G6
-                        </p>
-                        <p className="text-xs text-emerald-700 mt-2 font-medium">
-                          Section is used for Class-wise and Section-wise views. Passwords are saved per student (not a shared default).
-                        </p>
-                        <div className="mt-3">
-                          <Button 
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="text-xs border-emerald-200 text-slate-600 hover:bg-emerald-50/80"
-                            onClick={() => {
-                              const link = document.createElement('a');
-                              link.href = '/student_template.csv';
-                              link.download = 'student_template.csv';
-                              link.click();
-                            }}
-                          >
-                            <Download className="w-3 h-3 mr-1" />
-                            Download Template
-                          </Button>
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50/80 p-4">
+                      <div className="flex items-center gap-3">
+                        <FileSpreadsheet className="h-8 w-8 text-emerald-700" />
+                        <div>
+                          <p className="font-medium text-slate-900">CSV template</p>
+                          <p className="text-sm text-slate-600">
+                            name, username, password, classnumber, section, productcode (+ optional phone, email, rollnumber)
+                          </p>
                         </div>
                       </div>
-                  <input
-                    type="file"
-                    accept=".csv"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) {
-                        setSelectedFile(file);
-                      }
-                    }}
-                    className="mt-4 w-full"
-                    ref={fileInputRef}
-                  />
-                  
-                  {selectedFile && (
-                    <div className="mt-4 p-3 bg-emerald-50/80 rounded-lg border border-emerald-200">
-                      <p className="text-xs sm:text-sm text-slate-600 mb-2">Selected file:</p>
-                      <p className="text-xs sm:text-sm font-medium text-[var(--brand-navy)]">{selectedFile.name}</p>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="border-emerald-200 text-slate-600 hover:bg-emerald-50/80"
+                        onClick={downloadStudentCsvTemplate}
+                      >
+                        <Download className="mr-2 h-4 w-4" />
+                        Download
+                      </Button>
                     </div>
-                  )}
-                  
-                  <div className="flex justify-end space-x-3 mt-6">
-                    <Button 
-                      type="button" 
-                      variant="outline" 
-                      onClick={() => {
-                        setIsUploadDialogOpen(false);
-                        setSelectedFile(null);
-                        if (fileInputRef.current) {
-                          fileInputRef.current.value = '';
-                        }
-                      }}
-                      className="border-emerald-200 text-slate-600 hover:bg-emerald-50/80"
-                    >
-                      Cancel
-                    </Button>
-                    <Button 
-                      type="button"
-                      onClick={() => {
-                        if (selectedFile && !isUploading) {
-                          handleCSVUpload(selectedFile);
-                        }
-                      }}
-                      disabled={!selectedFile || isUploading}
-                      className="bg-gradient-to-r from-emerald-500 to-[var(--brand-emerald)] hover:opacity-95 text-white disabled:opacity-50"
-                    >
-                      {isUploading ? (
-                        <>
-                          <Loader2 className="w-3 h-3 sm:w-4 sm:h-4 mr-2 animate-spin" />
-                          Uploading...
-                        </>
-                      ) : (
-                        <>
-                          <Upload className="w-3 h-3 sm:w-4 sm:h-4 mr-2" />
-                          Upload Students
-                        </>
-                      )}
-                    </Button>
+                    <div>
+                      <Label htmlFor="students-csv-file" className="mb-2 block font-medium text-slate-700">
+                        Upload filled CSV / Excel
+                      </Label>
+                      <Input
+                        id="students-csv-file"
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".csv,.xlsx,.xls"
+                        onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
+                      />
+                      {selectedFile ? (
+                        <p className="mt-2 text-sm font-medium text-[var(--brand-navy)]">{selectedFile.name}</p>
+                      ) : null}
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => {
+                          setIsUploadDialogOpen(false);
+                          setSelectedFile(null);
+                          if (fileInputRef.current) fileInputRef.current.value = '';
+                        }}
+                        className="border-emerald-200 text-slate-600 hover:bg-emerald-50/80"
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        type="button"
+                        onClick={() => {
+                          if (selectedFile && !isUploading) {
+                            handleCSVUpload(selectedFile);
+                          }
+                        }}
+                        disabled={!selectedFile || isUploading}
+                        className="bg-gradient-to-r from-emerald-500 to-[var(--brand-emerald)] hover:opacity-95 text-white disabled:opacity-50"
+                      >
+                        {isUploading ? (
+                          <>
+                            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                            Uploading…
+                          </>
+                        ) : (
+                          <>
+                            <Upload className="mr-2 h-4 w-4" />
+                            Upload students
+                          </>
+                        )}
+                      </Button>
+                    </div>
                   </div>
-                </div>
-        </div>
-            </DialogContent>
+                </DialogContent>
           </Dialog>
           
-          <Dialog open={isAddDialogOpen} onOpenChange={setIsAddDialogOpen}>
+          <Dialog
+            open={isAddDialogOpen}
+            onOpenChange={(open) => {
+              setIsAddDialogOpen(open);
+              if (open) {
+                setNewStudent((prev) => ({
+                  ...prev,
+                  abacusEnabled: false,
+                  abacusCategory: prev.abacusCategory || abacusSchool?.category || '',
+                  abacusLevel: prev.abacusLevel || abacusSchool?.level || '',
+                }));
+              }
+            }}
+          >
           <DialogTrigger asChild>
             <Button className={cn(adminPremiumAccentBtn, 'h-10')}>
               <UserPlus className="w-4 h-4 mr-2" />
               Add student
             </Button>
           </DialogTrigger>
-                <DialogContent className={cn(SWS_DIALOG, 'max-w-lg')}>
-                  <DialogHeader>
+                <DialogContent className={cn(SWS_DIALOG_FORM)}>
+                  <DialogHeader className="shrink-0 border-b border-emerald-100/80 px-4 pb-3 pt-4 sm:px-6 sm:pt-6">
                     <DialogTitle className="text-lg sm:text-xl font-semibold text-[var(--brand-navy)]">Add New Student</DialogTitle>
                     <DialogDescription className="text-slate-600">
                       Add a student with class and their own login password (min 6 characters).
                     </DialogDescription>
                   </DialogHeader>
-                  <form onSubmit={handleAddStudent} className="space-y-3 sm:space-y-4 lg:space-y-6">
+                  <form onSubmit={handleAddStudent} className="flex min-h-0 flex-1 flex-col">
+                    <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3 sm:space-y-4 sm:px-6 sm:py-4">
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <div className="space-y-2">
                         <Label htmlFor="name" className="text-xs sm:text-sm font-medium text-slate-800">
@@ -1023,8 +1676,22 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
                   />
                 </div>
                       <div className="space-y-2">
+                        <Label htmlFor="username" className="text-xs sm:text-sm font-medium text-slate-800">
+                          Username <span className="text-red-500">*</span>
+                        </Label>
+                  <Input
+                    id="username"
+                    value={newStudent.username}
+                    onChange={(e) => setNewStudent({ ...newStudent, username: e.target.value })}
+                    placeholder="Enter username"
+                    className={cn(STUDENT_FORM_FIELD_CLASS, 'rounded-xl font-mono')}
+                    required
+                    autoComplete="off"
+                  />
+                </div>
+                      <div className="space-y-2">
                         <Label htmlFor="email" className="text-xs sm:text-sm font-medium text-slate-800">
-                          Email <span className="text-red-500">*</span>
+                          Email <span className="text-slate-500">(optional)</span>
                         </Label>
                   <Input
                     id="email"
@@ -1032,14 +1699,14 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
                     value={newStudent.email}
                     onChange={(e) => setNewStudent({ ...newStudent, email: e.target.value })}
                     className={cn(STUDENT_FORM_FIELD_CLASS, 'rounded-xl')}
-                    required
                   />
                 </div>
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <div className="space-y-2">
                         <Label htmlFor="classNumber" className="text-xs sm:text-sm font-medium text-slate-800">
-                          Class Number <span className="text-red-500">*</span>
+                          {newStudentUsesAbacusProduct ? 'Abacus level' : 'Class Number'}{' '}
+                          <span className="text-red-500">*</span>
                         </Label>
                   <Input
                     id="classNumber"
@@ -1047,34 +1714,63 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
                     onChange={(e) => setNewStudent({ ...newStudent, classNumber: e.target.value })}
                     className={cn(STUDENT_FORM_FIELD_CLASS, 'rounded-xl')}
                     required
-                    placeholder="e.g. 7, 8, 10"
+                    placeholder={newStudentUsesAbacusProduct ? 'e.g. 1, 2, 3 (licensed level)' : 'e.g. 7, 8, 10'}
+                  />
+                </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="rollNumber" className="text-xs sm:text-sm font-medium text-slate-800">
+                          Roll Number <span className="text-slate-500">(optional)</span>
+                        </Label>
+                  <Input
+                    id="rollNumber"
+                    value={newStudent.rollNumber}
+                    onChange={(e) => setNewStudent({ ...newStudent, rollNumber: e.target.value })}
+                    className={cn(STUDENT_FORM_FIELD_CLASS, 'rounded-xl')}
+                    placeholder="e.g. 101"
                   />
                 </div>
                     </div>
                     {schoolProducts.length > 0 ? (
                       <div className="space-y-2">
                         <Label className="text-xs sm:text-sm font-medium text-slate-800">
-                          Book product <span className="text-red-500">*</span>
+                          Assigned products <span className="text-red-500">*</span>
                         </Label>
-                        <Select
-                          value={newStudent.productCode}
-                          onValueChange={(v) => setNewStudent({ ...newStudent, productCode: v })}
-                        >
-                          <SelectTrigger className={cn(STUDENT_FORM_FIELD_CLASS, 'rounded-xl')}>
-                            <SelectValue placeholder="Select product" />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {schoolProducts.map((p) => (
-                              <SelectItem key={p.code} value={p.code}>
-                                {p.name}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                        <p className="text-sm text-slate-600">Select the products, classes/levels, and subjects/categories this student can access.</p>
+                        <TeacherProductAssignmentEditor rows={newProductRows} onChange={setNewProductRows} catalogProducts={schoolProducts} schoolAssignments={schoolAssignments} />
                         {capacityHint ? (
-                          <p className="text-xs text-amber-800">{capacityHint}</p>
+                          <p
+                            className={cn(
+                              'text-xs',
+                              enrollmentBlocked ? 'text-red-700 font-medium' : 'text-amber-800',
+                            )}
+                          >
+                            {capacityHint}
+                          </p>
                         ) : null}
                       </div>
+                    ) : null}
+                    {schoolHasAbacus ? (
+                      <AbacusAccessPanel
+                        enabled={newStudent.abacusEnabled}
+                        onEnabledChange={(on) =>
+                          setNewStudent((prev) => ({ ...prev, abacusEnabled: on }))
+                        }
+                        catalog={abacusCatalog}
+                        category={newStudent.abacusCategory}
+                        level={newStudent.abacusLevel}
+                        onCategoryChange={(value) =>
+                          setNewStudent((prev) => ({
+                            ...prev,
+                            abacusCategory: value,
+                            abacusLevel: '',
+                          }))
+                        }
+                        onLevelChange={(value) =>
+                          setNewStudent((prev) => ({ ...prev, abacusLevel: value }))
+                        }
+                        fieldClass={cn(STUDENT_FORM_FIELD_CLASS, 'rounded-xl')}
+                        levelLabel="Level (ceiling)"
+                      />
                     ) : null}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <div className="space-y-2">
@@ -1126,7 +1822,8 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
                         </div>
                       </div>
                     </div>
-                    <div className="flex justify-end space-x-3 pt-4">
+                    </div>
+                    <div className="flex shrink-0 justify-end space-x-3 border-t border-emerald-100/80 bg-white/95 px-4 py-3 sm:px-6 sm:py-4">
                       <Button 
                         type="button" 
                         variant="outline" 
@@ -1137,7 +1834,8 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
                   </Button>
                       <Button 
                         type="submit"
-                        className="bg-gradient-to-r from-emerald-500 to-[var(--brand-emerald)] hover:opacity-95 rounded-xl backdrop-blur-sm"
+                        disabled={!!enrollmentBlocked}
+                        className="bg-gradient-to-r from-emerald-500 to-[var(--brand-emerald)] hover:opacity-95 rounded-xl backdrop-blur-sm disabled:opacity-50"
                       >
                   Add Student
                 </Button>
@@ -1146,12 +1844,12 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
               </DialogContent>
             </Dialog>
             
-            {students.length > 0 ? (
+            {!mobileParity && students.length > 0 ? (
             <Dialog open={isDeleteAllDialogOpen} onOpenChange={setIsDeleteAllDialogOpen}>
               <DialogTrigger asChild>
                 <Button
-                  variant="outline"
-                  className="h-10 border-red-200 text-red-700 hover:bg-red-50"
+                  variant="destructive"
+                  className="h-10"
                 >
                   <Trash2 className="w-4 h-4 mr-2" />
                   Delete all
@@ -1238,7 +1936,8 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
           </div>
         </AdminPanel>
 
-        <AdminPanel variant="premium" className="p-0 overflow-hidden">
+        <AdminPanel variant="premium" className={mobileParity ? undefined : 'p-0 overflow-hidden'}>
+          {!mobileParity ? (
           <div className="sws-panel-header px-4 py-4 sm:px-6">
             <h3 className="text-lg font-bold text-[var(--brand-navy)]">Student list</h3>
             <p className="text-sm text-slate-600 mt-0.5">
@@ -1246,19 +1945,31 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
               {searchTerm.trim() ? ' matching your search' : ''}
             </p>
           </div>
+          ) : (
+          <div className="px-1 pb-2">
+            <h3 className="text-base font-bold text-[var(--brand-navy)]">Students</h3>
+            <p className="text-sm text-slate-600 mt-0.5">Add students with class and login — same as mobile.</p>
+          </div>
+          )}
         
           {filteredStudents.length > 0 ? (
-            <div className="p-3 sm:p-4 lg:p-6 space-y-3 sm:space-y-4 lg:space-y-6">
-              {studentViewMode === 'all' && (
-                <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 board:grid-cols-4 uhd:grid-cols-5 gap-4 [&>*]:min-w-0">
+            <div className={cn(
+              mobileParity ? 'space-y-3' : 'p-3 sm:p-4 lg:p-6 space-y-3 sm:space-y-4 lg:space-y-6',
+            )}>
+              {(mobileParity || studentViewMode === 'all') && (
+                <div className={cn(
+                  mobileParity
+                    ? 'space-y-3'
+                    : 'grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 board:grid-cols-4 uhd:grid-cols-5 gap-4 [&>*]:min-w-0',
+                )}>
                   {filteredStudents.map((student, index) => renderStudentCard(student, index))}
                 </div>
               )}
 
-              {studentViewMode === 'class-wise' && (
+              {!mobileParity && studentViewMode === 'class-wise' && (
                 <div className="space-y-4">
                   {Object.keys(classSectionGroups).sort(sortByClassLabel).map((classKey) => {
-                    const isClassCollapsed = collapsedClasses[classKey] ?? true;
+                    const isClassCollapsed = collapsedClasses[classKey] ?? false;
                     return (
                       <div key={classKey} className="rounded-xl border border-emerald-200 bg-white/70 shadow-sm">
                         <button
@@ -1268,7 +1979,9 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
                         >
                           <div className="flex items-center gap-2">
                             {isClassCollapsed ? <ChevronRight className="w-3 h-3 sm:w-4 sm:h-4 text-slate-600" /> : <ChevronDown className="w-3 h-3 sm:w-4 sm:h-4 text-slate-600" />}
-                            <span className="font-semibold text-[var(--brand-navy)]">{classKey}</span>
+                            <span className="font-semibold text-[var(--brand-navy)]">
+                              Class {classKey}
+                            </span>
                           </div>
                           <Badge className="bg-emerald-50 text-slate-600 border border-emerald-200">
                             {Object.values(classSectionGroups[classKey]).flat().length} students
@@ -1397,14 +2110,20 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
 
       {/* Edit Student Dialog */}
       <Dialog open={isEditDialogOpen} onOpenChange={setIsEditDialogOpen}>
-        <DialogContent className={cn(SWS_DIALOG, 'max-w-md')}>
-          <DialogHeader>
-            <DialogTitle className="text-lg sm:text-xl font-semibold text-[var(--brand-navy)]">Edit Student Details</DialogTitle>
+        <DialogContent className={cn(SWS_DIALOG_FORM, 'max-w-3xl')}>
+          <DialogHeader className="shrink-0 border-b border-emerald-100/80 px-4 pb-3 pt-4 sm:px-6 sm:pt-6">
+            <DialogTitle className="text-lg sm:text-xl font-semibold text-[var(--brand-navy)]">Edit Student &amp; Assign Products</DialogTitle>
             <DialogDescription className="text-slate-600">
               {selectedStudentForEdit && `Update information for ${selectedStudentForEdit.name}`}
             </DialogDescription>
           </DialogHeader>
-          <form onSubmit={handleUpdateStudent} className="space-y-4">
+          <form onSubmit={handleUpdateStudent} className="flex min-h-0 flex-1 flex-col">
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-3 sm:px-6 sm:py-4">
+            <section className="space-y-3">
+              <Label>Assigned products</Label>
+              <p className="text-sm text-slate-600">This student can access only the selected products, classes/levels, and subjects/categories. Remove all assignments to revoke product access.</p>
+              <TeacherProductAssignmentEditor rows={editProductRows} onChange={setEditProductRows} catalogProducts={schoolProducts} schoolAssignments={schoolAssignments} />
+            </section>
             <div className="space-y-2">
               <Label htmlFor="edit-name" className="text-[var(--brand-navy)]">Full Name *</Label>
               <Input
@@ -1418,19 +2137,29 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
             </div>
             
             <div className="space-y-2">
-              <Label htmlFor="edit-email" className="text-[var(--brand-navy)]">Email *</Label>
+              <Label htmlFor="edit-username" className="text-[var(--brand-navy)]">Username (login)</Label>
               <Input
-                id="edit-email"
-                type="email"
-                value={editStudent.email}
-                onChange={(e) => setEditStudent({ ...editStudent, email: e.target.value })}
-                placeholder="Enter email"
-                required
+                id="edit-username"
+                value={editStudent.username}
+                readOnly
                 disabled
-                className="border-emerald-200 bg-gray-100"
+                className="border-emerald-200 bg-gray-100 font-mono"
               />
-              <p className="text-xs text-emerald-700">Email cannot be changed</p>
+              <p className="text-xs text-emerald-700">Username cannot be changed here</p>
             </div>
+            {editStudent.email ? (
+              <div className="space-y-2">
+                <Label htmlFor="edit-email" className="text-[var(--brand-navy)]">Contact email</Label>
+                <Input
+                  id="edit-email"
+                  type="email"
+                  value={editStudent.email}
+                  readOnly
+                  disabled
+                  className="border-emerald-200 bg-gray-100"
+                />
+              </div>
+            ) : null}
             
             <div className="space-y-2">
               <Label htmlFor="edit-classNumber" className="text-[var(--brand-navy)]">Class Number</Label>
@@ -1442,7 +2171,18 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
                 className="border-emerald-200 focus:border-emerald-400"
               />
             </div>
-            
+
+            <div className="space-y-2">
+              <Label htmlFor="edit-rollNumber" className="text-[var(--brand-navy)]">Roll Number</Label>
+              <Input
+                id="edit-rollNumber"
+                value={editStudent.rollNumber}
+                onChange={(e) => setEditStudent({ ...editStudent, rollNumber: e.target.value })}
+                placeholder="Enter roll number (used to match scanned OMR sheets)"
+                className="border-emerald-200 focus:border-emerald-400"
+              />
+            </div>
+
             <div className="space-y-2">
               <Label htmlFor="edit-phone" className="text-[var(--brand-navy)]">Phone Number</Label>
               <Input
@@ -1455,6 +2195,53 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
               />
             </div>
             
+            {schoolHasAbacus ? (
+              <>
+                {editStudent.abacusEnabled && !editStudent.hadAbacusProfile ? (
+                  <p className="text-xs text-slate-600 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2">
+                    This student does not have Abacus access yet. Enter a new password (min 6
+                    characters) below to create it, or save to sync using their existing LMS password.
+                  </p>
+                ) : null}
+                <AbacusAccessPanel
+                  enabled={editStudent.abacusEnabled}
+                  onEnabledChange={(on) =>
+                    setEditStudent((prev) => ({ ...prev, abacusEnabled: on }))
+                  }
+                  catalog={abacusCatalog}
+                  category={editStudent.abacusCategory}
+                  level={editStudent.abacusLevel}
+                  onCategoryChange={(value) =>
+                    setEditStudent((prev) => ({
+                      ...prev,
+                      abacusCategory: value,
+                      abacusLevel: '',
+                    }))
+                  }
+                  onLevelChange={(value) =>
+                    setEditStudent((prev) => ({ ...prev, abacusLevel: value }))
+                  }
+                  fieldClass={cn(STUDENT_FORM_FIELD_CLASS, 'rounded-xl')}
+                        levelLabel="Level (ceiling)"
+                />
+                <div className="space-y-2">
+                  <Label htmlFor="edit-abacus-password" className="text-[var(--brand-navy)]">
+                    Password (only if Abacus access not set yet)
+                  </Label>
+                  <Input
+                    id="edit-abacus-password"
+                    type="password"
+                    value={editStudent.abacusPassword}
+                    onChange={(e) =>
+                      setEditStudent({ ...editStudent, abacusPassword: e.target.value })
+                    }
+                    placeholder="Min 6 characters — leave blank if already linked"
+                    className="border-emerald-200 focus:border-emerald-400"
+                  />
+                </div>
+              </>
+            ) : null}
+
             <div className="flex items-center space-x-2">
               <input
                 type="checkbox"
@@ -1468,7 +2255,9 @@ const UserManagement = ({ schoolAdminId }: UserManagementProps = {}) => {
               </Label>
             </div>
             
-            <div className="flex justify-end space-x-2 pt-4 border-t border-emerald-200">
+            </div>
+            
+            <div className="flex shrink-0 justify-end space-x-2 border-t border-emerald-100/80 bg-white/95 px-4 py-3 sm:px-6 sm:py-4">
               <Button
                 type="button"
                 variant="outline"

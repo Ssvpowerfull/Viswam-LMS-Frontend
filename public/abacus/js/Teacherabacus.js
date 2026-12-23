@@ -8,14 +8,54 @@ let questionBox = null;
 const RODS=13;
 const BEAD_H=24;
 const BAR_TOP=52;
-const FIRST_EARTH=BAR_TOP;
-const EARTH_DOWN=[250-(4*BEAD_H),250-(3*BEAD_H),250-(2*BEAD_H),250-BEAD_H];
+const DESIGN_ROD_H=250;
+
+function barTopForRod(rodHeight){
+return Math.round(rodHeight*(BAR_TOP/DESIGN_ROD_H));
+}
+
+function beadHeightForRod(rodHeight){
+return Math.max(12,Math.round(rodHeight*(BEAD_H/DESIGN_ROD_H)));
+}
+
+function updateHeaven(s){
+const rod=s.up.parentElement;
+const rodHeight=rod.offsetHeight;
+if(rodHeight<=0) return;
+const beadH=beadHeightForRod(rodHeight);
+s.up.style.height=beadH+"px";
+const barTop=barTopForRod(rodHeight);
+s.up.style.top=s.h?(barTop-beadH)+"px":"0px";
+}
+
+function relayoutAbacus(){
+states.forEach(s=>{
+updateEarth(s);
+updateHeaven(s);
+});
+syncRodValuesLayout();
+}
 
 let abacusEl=null;
 let rowEl=null;
 let totalBoxEl=null;
+let rodValuesResizeObserver=null;
 
 const states=[];
+
+function syncRodValuesLayout(){
+if(!abacusEl || !rowEl) return;
+const width=abacusEl.getBoundingClientRect().width;
+if(width>0) rowEl.style.width=`${width}px`;
+}
+
+function attachRodValuesLayoutSync(){
+syncRodValuesLayout();
+if(typeof ResizeObserver==="undefined" || !abacusEl) return;
+if(rodValuesResizeObserver) rodValuesResizeObserver.disconnect();
+rodValuesResizeObserver=new ResizeObserver(()=>relayoutAbacus());
+rodValuesResizeObserver.observe(abacusEl);
+}
 
 function bindPageElements(){
 answerBox=document.getElementById("answerResult");
@@ -33,11 +73,24 @@ return (s.h?5:0)+s.e;
 }
 
 function showError(msg){
-if(errorBox) errorBox.innerText = msg;
+if(errorBox){
+errorBox.innerText = msg;
+errorBox.classList.remove("att-notice");
+}
+}
+
+function showNotice(msg){
+if(errorBox){
+errorBox.innerText = msg;
+errorBox.classList.add("att-notice");
+}
 }
 
 function clearError(){
-if(errorBox) errorBox.innerText = "";
+if(errorBox){
+errorBox.innerText = "";
+errorBox.classList.remove("att-notice");
+}
 }
 function normalizeInput(input){
 
@@ -82,18 +135,20 @@ function updateEarth(s){
 
     const rod = s.eb[0].parentElement;
     const rodHeight = rod.offsetHeight;
+    if(rodHeight<=0) return;
 
-    const BOTTOM_START = rodHeight - (4 * BEAD_H); // full stack base
-    const ACTIVE_START = BAR_TOP + 2; // just below bar
+    const beadH = beadHeightForRod(rodHeight);
+    const barTop = barTopForRod(rodHeight);
+    const BOTTOM_START = rodHeight - (4 * beadH);
+    const ACTIVE_START = barTop + 2;
 
-    // 1. Reset ALL beads to bottom stack (like image)
     for(let i=0;i<4;i++){
-        s.eb[i].style.top = (BOTTOM_START + i * BEAD_H) + "px";
+        s.eb[i].style.height = beadH + "px";
+        s.eb[i].style.top = (BOTTOM_START + i * beadH) + "px";
     }
 
-    // 2. Move active beads upward (touching bar)
     for(let i=0;i<s.e;i++){
-        s.eb[i].style.top = (ACTIVE_START + i * BEAD_H) + "px";
+        s.eb[i].style.top = (ACTIVE_START + i * beadH) + "px";
     }
 
 }
@@ -109,8 +164,8 @@ let line=document.createElement("div");
 line.className="rod-line";
 rod.appendChild(line);
 
-// CREATE DOT ONLY ON RODS 1,4,7,10,13
-if(i%3===0){
+/* Unit dots every 3 rods from the ones place (rightmost) — rods 1,4,7,10,13 on a 13-rod board. */
+if((RODS-1-i)%3===0){
 let dot=document.createElement("div");
 dot.className="unit-dot";
 rod.appendChild(dot);
@@ -129,7 +184,7 @@ let eb=[];
 for(let j=0;j<4;j++){
 let b=document.createElement("div");
 b.className="bead earth-bead";
-b.style.top=EARTH_DOWN[j]+"px";
+b.style.top="0px";
 rod.appendChild(b);
 eb.push(b);
 }
@@ -147,7 +202,7 @@ up.onclick=()=>{
 const wasActive=s.h;
 window.AbacusBeadCursor?.feedback(wasActive?"down":"up");
 s.h=!s.h;
-up.style.top=s.h?(BAR_TOP-BEAD_H)+"px":"0px";
+updateHeaven(s);
 box.innerText=rodValue(s);
 updateTotal();
 };
@@ -167,6 +222,8 @@ updateTotal();
 
 states.push(s);
 abacusEl.appendChild(rod);
+updateEarth(s);
+updateHeaven(s);
 
 }
 
@@ -182,7 +239,7 @@ function clearAbacus(){
 states.forEach(s=>{
 s.h=false;
 s.e=0;
-s.up.style.top="0px";
+updateHeaven(s);
 updateEarth(s);
 s.box.innerText="0";
 });
@@ -200,6 +257,8 @@ states.length=0;
 for(let i=0;i<RODS;i++) createRod(i);
 window.AbacusBeadCursor?.resetBoardBinding?.();
 window.AbacusBeadCursor?.bindBoard(abacusEl);
+attachRodValuesLayoutSync();
+requestAnimationFrame(()=>relayoutAbacus());
 updateTotal();
 }
 
@@ -377,7 +436,7 @@ s.e=val
 
 }
 
-s.up.style.top=s.h?(BAR_TOP-BEAD_H)+"px":"0px"
+updateHeaven(s)
 
 updateEarth(s)
 
@@ -402,6 +461,96 @@ return `10^${place}`
 
 /* EXECUTE STEP */
 
+function appendStepLine(step) {
+  bindPageElements();
+  if (!stepList) return;
+  const div = document.createElement("div");
+  div.className = "step";
+  div.innerText = step.text;
+  stepList.appendChild(div);
+}
+
+function clearRodHighlights() {
+  document.querySelectorAll(".rod").forEach((x) => {
+    x.style.background = "";
+  });
+}
+
+function applyStepToBoard(step) {
+  bindPageElements();
+  if (step.type === "info") {
+    if (techniqueBox) techniqueBox.innerText = step.tech;
+    clearRodHighlights();
+    return;
+  }
+
+  highlightRod(step.rod);
+
+  if (techniqueBox) {
+    techniqueBox.innerText =
+      `Technique : ${step.tech}\nStep : ${step.type === "add" ? "+" : "-"} ${step.value}`;
+  }
+
+  const current = getRodValue(step.rod);
+  let result = current;
+
+  if (step.type === "add") result = current + step.value;
+  if (step.type === "sub") result = current - step.value;
+
+  if (result > 9) {
+    setRodValue(step.rod, result - 10);
+    let left = step.rod - 1;
+    while (left >= 0) {
+      const carried = getRodValue(left) + 1;
+      if (carried <= 9) {
+        setRodValue(left, carried);
+        break;
+      }
+      setRodValue(left, 0);
+      left--;
+    }
+  } else if (result < 0) {
+    let left = Math.max(0, step.rod - 1);
+    while (left >= 0 && getRodValue(left) === 0) {
+      setRodValue(left, 9);
+      left--;
+    }
+    if (left >= 0) setRodValue(left, getRodValue(left) - 1);
+    setRodValue(step.rod, result + 10);
+  } else {
+    setRodValue(step.rod, result);
+  }
+}
+
+function replaySteps(upToExclusive) {
+  bindPageElements();
+  clearAbacus();
+  if (stepList) stepList.innerHTML = "";
+  if (techniqueBox) techniqueBox.innerText = "Ready";
+  clearRodHighlights();
+
+  for (let i = 0; i < upToExclusive; i++) {
+    appendStepLine(steps[i]);
+    applyStepToBoard(steps[i]);
+  }
+}
+
+function previousStep() {
+  bindPageElements();
+  if (!isPrepared || steps.length === 0) return;
+
+  if (stepIndex > steps.length) {
+    stepIndex = steps.length;
+    replaySteps(stepIndex);
+    return;
+  }
+
+  if (stepIndex <= 0) return;
+
+  stepIndex--;
+  replaySteps(stepIndex);
+}
+
 function nextStep(){
 
     // 🔥 IF FINISHED → NEXT CLICK CLEARS EVERYTHING
@@ -411,7 +560,7 @@ if(stepIndex === steps.length && steps.length > 0){
 
     let ans = calculateExpression()
     if(ans !== null){
-        answerBox.innerText = ans
+        answerBox.innerText = formatAnswerDisplay(ans)
     }
 
     stepIndex++  // prevent repeat
@@ -424,75 +573,21 @@ if (!isPrepared) {
     isPrepared = true;
     let ans = calculateExpression();
     if (ans !== null && answerBox) {
-        answerBox.innerText = ans;
+        answerBox.innerText = formatAnswerDisplay(ans);
     }
 }
 
 if(stepIndex>=steps.length) return
 
 let step=steps[stepIndex]
-let div=document.createElement("div")
-div.className="step"
-div.innerText=step.text
-stepList.appendChild(div)
+appendStepLine(step)
 
 if(step.type==="info"){
-techniqueBox.innerText = step.tech
 stepIndex++
 return
 }
 
-highlightRod(step.rod)
-
-techniqueBox.innerText =
-`Technique : ${step.tech}
-Step : ${step.type==="add" ? "+" : "-"} ${step.value}`
-
-let current=getRodValue(step.rod)
-
-let result=current
-
-if(step.type==="add")
-result=current+step.value
-
-if(step.type==="sub")
-result=current-step.value
-
-/* HANDLE CARRY */
-
-if(result>9){
-
-setRodValue(step.rod,result-10)
-
-let left=Math.max(0,step.rod-1)
-
-if(left>=0)
-setRodValue(left,getRodValue(left)+1)
-
-}
-
-else if(result<0){
-
-let left=Math.max(0,step.rod-1)
-
-while(left>=0 && getRodValue(left)===0){
-setRodValue(left,9)
-left--
-}
-
-if(left>=0){
-setRodValue(left,getRodValue(left)-1)
-}
-
-setRodValue(step.rod,result+10)
-
-}
-
-else{
-
-setRodValue(step.rod,result)
-
-}
+applyStepToBoard(step)
 
 stepIndex++
 if(stepIndex > steps.length){
@@ -506,9 +601,12 @@ if(stepIndex > steps.length){
 function clearQuestion(){
 
     // 🧹 clear input + UI
-    questionBox.value = ""
-    errorBox.innerText = ""
-    stepList.innerHTML = ""
+    if (questionBox) questionBox.value = ""
+    if (errorBox) {
+      errorBox.innerText = ""
+      errorBox.classList.remove("att-notice")
+    }
+    if (stepList) stepList.innerHTML = ""
 
     // 🔄 reset logic
     steps = []
@@ -518,9 +616,9 @@ function clearQuestion(){
     // 🧮 reset abacus
     clearAbacus()
 
-    // 🧾 reset display
-    techniqueBox.innerText = "Ready"
-    answerBox.innerText = "0"
+    // 🧾 reset display — answer must clear whenever the question is cleared
+    if (techniqueBox) techniqueBox.innerText = "Ready"
+    if (answerBox) answerBox.innerText = "0"
 
 }   
 
@@ -538,7 +636,7 @@ function startSolve(showAnswer = true){
     if(showAnswer){
         let ans = calculateExpression()
         if(ans !== null){
-            answerBox.innerText = ans
+            answerBox.innerText = formatAnswerDisplay(ans)
         }
     }
 
@@ -554,7 +652,8 @@ function startSolve(showAnswer = true){
     let levelCheck = window.validateTeacherQuestionForLevel?.(
         questionBox.value,
         student.category || "",
-        student.level || ""
+        student.level || "",
+        { demoMode: true }
     )
     if(levelCheck && !levelCheck.ok){
         showError(levelCheck.message)
@@ -562,6 +661,12 @@ function startSolve(showAnswer = true){
     }
 
     clearError()
+
+    if(levelCheck && levelCheck.ok && levelCheck.stepsAllowed === false){
+        showNotice(levelCheck.warning)
+        techniqueBox.innerText = "Answer only"
+        return
+    }
 
     let tempStates = new Array(RODS).fill(0)
 
@@ -579,7 +684,6 @@ function startSolve(showAnswer = true){
 
         if(opObj.op === "+"){
             generateStepsForPair({
-                a: runningValue.toString(),
                 b: opObj.num,
                 op: "+"
             }, tempStates)
@@ -587,7 +691,6 @@ function startSolve(showAnswer = true){
         }
         else if(opObj.op === "-"){
             generateStepsForPair({
-                a: runningValue.toString(),
                 b: opObj.num,
                 op: "-"
             }, tempStates)
@@ -641,81 +744,183 @@ setRodValue(rodIndex, parseInt(digits[i]))
 function calculateExpression(){
 
 let text = normalizeInput(questionBox.value);
+if(!text || !/^[\d+\-*/().]+$/.test(text)) return null;
 
-let tokens = text.match(/(\d+(\.\d+)?|[\+\-\*\/])/g);
+let pos = 0;
+const peek = () => text[pos];
+const consume = () => text[pos++];
 
-if(!tokens) return null;
-
-let result = parseFloat(tokens.shift());
-
-while(tokens.length >= 2){
-
-let op = tokens.shift();
-let num = parseFloat(tokens.shift());
-
-if(op === "+") result += num;
-else if(op === "-") result -= num;
-else if(op === "*") result *= num;
-else if(op === "/"){
-if(num === 0) return null;
-result /= num;
+function parseNumber(){
+const start = pos;
+while(peek() >= "0" && peek() <= "9") pos++;
+if(peek() === "."){
+pos++;
+while(peek() >= "0" && peek() <= "9") pos++;
+}
+if(pos === start) return null;
+const num = parseFloat(text.slice(start, pos));
+return Number.isNaN(num) ? null : num;
 }
 
+function parseFactor(){
+if(peek() === "+"){ consume(); return parseFactor(); }
+if(peek() === "-"){
+consume();
+const value = parseFactor();
+return value == null ? null : -value;
+}
+if(peek() === "("){
+consume();
+const value = parseExpression();
+if(value == null || peek() !== ")") return null;
+consume();
+return value;
+}
+return parseNumber();
 }
 
+function parseTerm(){
+let left = parseFactor();
+if(left == null) return null;
+while(peek() === "*" || peek() === "/"){
+const op = consume();
+const right = parseFactor();
+if(right == null) return null;
+if(op === "/"){
+if(right === 0) return null;
+left /= right;
+}else{
+left *= right;
+}
+}
+return left;
+}
+
+function parseExpression(){
+let left = parseTerm();
+if(left == null) return null;
+while(peek() === "+" || peek() === "-"){
+const op = consume();
+const right = parseTerm();
+if(right == null) return null;
+left = op === "+" ? left + right : left - right;
+}
+return left;
+}
+
+const result = parseExpression();
+if(result == null || pos !== text.length) return null;
 if(Number.isInteger(result)) return result;
 return parseFloat(result.toFixed(4));
 
 }
 
+/** Whole-number division with remainder → "18 ( 2 )" for the tutorial answer box. */
+function formatAnswerDisplay(numeric){
+if(numeric == null) return "0";
+const q = parseQuestion();
+const text = normalizeInput(questionBox.value);
+if(q && text && !/[().]/.test(text)){
+let value = parseInt(q.start, 10);
+let remLabel = null;
+for(const opObj of q.operations){
+const n = parseInt(opObj.num, 10);
+if(Number.isNaN(value) || Number.isNaN(n)){
+remLabel = null;
+break;
+}
+if(opObj.op === "+"){
+value += n;
+remLabel = null;
+}else if(opObj.op === "-"){
+value -= n;
+remLabel = null;
+}else if(opObj.op === "*"){
+value *= n;
+remLabel = null;
+}else if(opObj.op === "/"){
+if(n === 0){
+remLabel = null;
+break;
+}
+const remainder = value % n;
+const quotient = Math.floor(value / n);
+remLabel = remainder !== 0 ? `${quotient} ( ${remainder} )` : null;
+value = quotient;
+}
+}
+if(remLabel) return remLabel;
+}
+return String(numeric);
+}
+
+function placeLabel(power){
+return getPlaceName(RODS-1-power).toLowerCase();
+}
+
+function formatMulDigitStep(digit, factor, placePower){
+const product = digit * factor;
+if(product < 10){
+return `${digit} × ${factor} = ${product} in ${placeLabel(placePower)} place`;
+}
+const ones = product % 10;
+const carry = Math.floor(product / 10);
+return `${digit} × ${factor} = ${product}. Add ${carry} in ${placeLabel(placePower + 1)} place and ${ones} in ${placeLabel(placePower)} place`;
+}
+
 function generateMultiplicationSteps(multiplicand, multiplier, tempStates){
 
-let mc = parseInt(multiplicand, 10);
-let ml = parseInt(multiplier, 10);
+let originalMc = parseInt(multiplicand, 10);
+let originalMl = parseInt(multiplier, 10);
 
-if(Number.isNaN(mc) || Number.isNaN(ml) || mc < 0 || ml < 0){
+if(Number.isNaN(originalMc) || Number.isNaN(originalMl) || originalMc < 0 || originalMl < 0){
 showError("Multiplication requires non-negative whole numbers");
 return;
 }
 
-if(ml === 0 || mc === 0){
+if(originalMl === 0 || originalMc === 0){
 steps.push({
 rod:-1,
 type:"info",
 value:0,
 tech:"Multiplication",
-text:`${mc} × ${ml} = 0`
+text:`${originalMc} × ${originalMl} = 0`
 });
 tempStates.fill(0);
 return;
 }
 
-steps.push({
-rod:-1,
-type:"info",
-value:0,
-tech:"Multiplication",
-text:`Multiply ${mc} × ${ml}: add ${mc}, ${ml} time(s)`
-});
-
+// Digit-by-digit: each multiplicand digit × each multiplier digit, placed by value.
 tempStates.fill(0);
 
-for(let i=0;i<ml;i++){
+const mcDigits = String(originalMc).split("").map((d) => parseInt(d, 10));
+const mlDigits = String(originalMl).split("").map((d) => parseInt(d, 10));
+
+for(let mi=0; mi<mlDigits.length; mi++){
+const mlDigit = mlDigits[mi];
+if(mlDigit === 0) continue;
+const mlPlace = mlDigits.length - 1 - mi;
+
+for(let ci=0; ci<mcDigits.length; ci++){
+const mcDigit = mcDigits[ci];
+if(mcDigit === 0) continue;
+const mcPlace = mcDigits.length - 1 - ci;
+const resultPlace = mcPlace + mlPlace;
+const product = mcDigit * mlDigit;
 
 steps.push({
 rod:-1,
 type:"info",
 value:0,
 tech:"Multiplication",
-text:`--- Addition ${i + 1} of ${ml}: + ${mc} ---`
+text:formatMulDigitStep(mcDigit, mlDigit, resultPlace)
 });
 
 generateStepsForPair({
-a:tempStates.slice().reverse().join("").replace(/^0+/,"") || "0",
-b:String(mc),
+b:String(product),
 op:"+"
-}, tempStates);
-
+}, tempStates, resultPlace);
+}
 }
 
 }
@@ -741,59 +946,79 @@ return;
 }
 
 let remainder = dv % ds;
+let quotient = Math.floor(dv / ds);
 
 steps.push({
 rod:-1,
 type:"info",
 value:0,
 tech:"Division",
-text:`Divide ${dv} ÷ ${ds}: subtract ${ds} repeatedly`
+text:`Divide ${dv} ÷ ${ds}: one quotient digit at a time, by place value`
 });
 
 generateLoadSteps(String(dv), tempStates);
 
-let running = dv;
-let count = 0;
+// Standard long-division technique: walk the dividend's digits left to right,
+// finding one quotient digit per place and subtracting (digit × divisor) shifted
+// to that place — not subtracting the divisor over and over.
+const digits = String(dv).split("").map(d => parseInt(d, 10));
+const n = digits.length;
+let runningRemainder = 0;
+const quotientDigits = [];
 
-while(running >= ds){
+for(let i=0;i<n;i++){
 
-count++;
+const place = n - 1 - i;
+runningRemainder = runningRemainder * 10 + digits[i];
+const q = Math.floor(runningRemainder / ds);
+quotientDigits.push(q);
 
+if(q > 0){
 steps.push({
 rod:-1,
 type:"info",
 value:0,
 tech:"Division",
-text:`--- Subtraction ${count}: ${running} − ${ds} ---`
+text:`--- ${getPlaceName(RODS-1-place)} : quotient digit ${q} (${q} × ${ds} = ${q*ds}), subtract shifted ---`
 });
 
 generateStepsForPair({
-a:String(running),
-b:String(ds),
+b:String(q*ds),
 op:"-"
-}, tempStates);
+}, tempStates, place);
+}
 
-running -= ds;
+runningRemainder -= q * ds;
 
 }
 
+const quotientDigitsStr = quotientDigits.join("").replace(/^0+(?=\d)/,"") || "0";
+
+if(remainder === 0){
 steps.push({
 rod:-1,
 type:"info",
 value:0,
 tech:"Division",
-text:remainder === 0
-? `Quotient = ${count} (board shows 0)`
-: `Quotient = ${count}, remainder ${remainder} (board shows ${running})`
+text:`Quotient = ${quotientDigitsStr} — placing result on the board`
 });
-
-if(remainder !== 0){
-showError(`${dv} ÷ ${ds} leaves remainder ${remainder}. Steps show repeated subtraction; exact quotient is ${Math.floor(dv / ds)} R${remainder}.`);
+tempStates.fill(0);
+generateLoadSteps(quotientDigitsStr, tempStates);
+}else{
+steps.push({
+rod:-1,
+type:"info",
+value:0,
+tech:"Division",
+text:`Quotient = ${quotient}, remainder ${remainder} (board shows the remainder)`
+});
 }
 
 }
 
-function generateStepsForPair(temp, tempStates){
+function generateStepsForPair(temp, tempStates, shift){
+
+shift = shift || 0;
 
 if(temp.op !== "+" && temp.op !== "-"){
 showError(`Cannot build bead steps for "${temp.op}". Use Show answer first.`);
@@ -805,7 +1030,8 @@ let max=B.length
 
 for(let i=max-1;i>=0;i--){
 
-let rodIndex = RODS-1-i
+let rodIndex = RODS-1-i-shift
+if(rodIndex < 0) continue
 let d2=parseInt(B[max-1-i])
 
 /* ✅ USE TEMP STATE */
@@ -824,7 +1050,12 @@ if(result > 9){
 tempStates[rodIndex] = result - 10
 
 let left = rodIndex - 1
-if(left >= 0) tempStates[left] += 1
+while(left >= 0){
+tempStates[left] = (tempStates[left] || 0) + 1
+if(tempStates[left] <= 9) break
+tempStates[left] = 0
+left--
+}
 
 }
 else if(result < 0){
@@ -892,6 +1123,7 @@ window.clearAbacus = clearAbacus;
 window.getAbacusValue = getAbacusValue;
 window.startSolve = startSolve;
 window.nextStep = nextStep;
+window.previousStep = previousStep;
 window.clearQuestion = clearQuestion;
 
 clearError();

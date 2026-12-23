@@ -1,5 +1,10 @@
-import { OttMobileOnlyGate } from "@/components/viswam-ott/OttMobileOnlyGate";
+import { DesktopAppPageShell } from "@/components/desktop/DesktopAppTabBar";
+import { DesktopDownloadsLibrary } from "@/components/desktop/DesktopDownloadsLibrary";
 
 export default function EduOTTDownloadsPage() {
-  return <OttMobileOnlyGate />;
+  return (
+    <DesktopAppPageShell>
+      <DesktopDownloadsLibrary role="student" browseOttHref="/edu-ott" />
+    </DesktopAppPageShell>
+  );
 }

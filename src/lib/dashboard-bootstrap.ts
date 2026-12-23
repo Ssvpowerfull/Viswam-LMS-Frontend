@@ -30,12 +30,35 @@ export type DashboardBootstrapPayload = {
     quizCount: number;
   };
   studyStreak: { count: number; message?: string } | null;
+  studentClassNumber?: string;
+  productScope?: {
+    products: Array<{
+      productCode: string;
+      productName: string;
+      slots?: import('@/lib/teacher-api').TeacherProductSlot[];
+      structureType?: string;
+      posterUrl?: string;
+      updatedAt?: string;
+      sortOrder?: number;
+    }>;
+    catalogProducts?: Array<{
+      productCode: string;
+      productName: string;
+      structureType?: string;
+      productGroup?: string;
+      openAccess?: boolean;
+      posterUrl?: string;
+      updatedAt?: string;
+      sortOrder?: number;
+    }>;
+  };
 };
 
 const BOOTSTRAP_CACHE_MS = 60_000;
 let cached: DashboardBootstrapPayload | null = null;
 let cachedAt = 0;
 let inflight: Promise<DashboardBootstrapPayload | null> | null = null;
+let cachedToken: string | null = null;
 
 export function invalidateDashboardBootstrapCache(): void {
   cached = null;
@@ -47,6 +70,10 @@ export async function fetchDashboardBootstrap(options: {
   force?: boolean;
 } = {}): Promise<DashboardBootstrapPayload | null> {
   const token = getAuthToken();
+  if (token !== cachedToken) {
+    invalidateDashboardBootstrapCache();
+    cachedToken = token;
+  }
   if (!token) return null;
 
   if (!options.force && cached && Date.now() - cachedAt < BOOTSTRAP_CACHE_MS) {
@@ -64,13 +91,14 @@ export async function fetchDashboardBootstrap(options: {
       });
       if (!res.ok) return null;
       const data = (await res.json()) as DashboardBootstrapPayload;
+      if (token !== getAuthToken()) return null;
       if (data?.success) {
         cached = data;
         cachedAt = Date.now();
       }
       return data?.success ? data : null;
     } catch {
-      return cached;
+      return token === getAuthToken() ? cached : null;
     } finally {
       inflight = null;
     }
