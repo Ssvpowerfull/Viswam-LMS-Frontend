@@ -1,6 +1,8 @@
 /** Super admin dashboard section ids (sidebar + main content switch). */
 export type SuperAdminView =
   | 'dashboard'
+  | 'modules'
+  | 'learning-paths'
   | 'admins'
   | 'analytics'
   | 'student-analytics'
@@ -11,8 +13,13 @@ export type SuperAdminView =
   | 'subjects'
   | 'subjects-and-content'
   | 'viswam-ott'
+  | 'viswam-ott-access'
   | 'courses'
   | 'add-admin'
   | 'calendar'
   | 'periods'
-  | 'abacus';
+  | 'operators'
+  | 'exams'
+  | 'omr-assessments'
+  | 'daily-dose'
+  | 'home-banners';

@@ -4,6 +4,9 @@ import { API_BASE_URL } from '@/lib/api-config';
 import { clearAuthData, getAuthToken, getUser, setUser } from '@/lib/auth-utils';
 import { fetchAuthUser } from '@/lib/auth-session';
 import { isAbacusUser } from '@/lib/abacus-auth';
+import { PortalNavButton } from '@/components/portal/PortalNavButton';
+import { shouldShowAbacusPortalEntry, switchToAbacusPortal } from '@/lib/product-access';
+import { MY_PROGRAMS_LABEL } from '@/lib/desktop/paths-navigation';
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
@@ -11,6 +14,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { useState, useEffect } from "react";
 import { ViswamLogo } from "@/components/brand/ViswamLogo";
 import { usePageTitle } from "@/hooks/use-page-title";
+import { isDesktopApp } from "@/lib/is-desktop-app";
 
 const NAV_INITIALS_KEY = "viswam_lms_nav_initials";
 
@@ -53,6 +57,7 @@ function readInitialsForNav(): string {
 
 export default function Navigation() {
   usePageTitle("Student Portal");
+  if (isDesktopApp()) return null;
   const [location, setLocation] = useLocation();
   const isMobile = useIsMobile();
   const [isLoggingOut, setIsLoggingOut] = useState(false);
@@ -154,12 +159,12 @@ export default function Navigation() {
 
   const navItems = [
     { path: "/dashboard", label: "Home", icon: LayoutDashboard },
-    { path: "/learning-paths", label: "Learning Paths", icon: BookOpen },
+    { path: "/learning-paths", label: MY_PROGRAMS_LABEL, icon: BookOpen },
     { path: "/edu-ott", label: "VISWAM OTT", icon: Video },
   ];
 
   const getCompactLabel = (label: string) => {
-    if (label === "Learning Paths") return "Learn";
+    if (label === MY_PROGRAMS_LABEL) return MY_PROGRAMS_LABEL;
     if (label === "VISWAM OTT") return "OTT";
     if (label === "Home") return "Home";
     return label;
@@ -171,7 +176,8 @@ export default function Navigation() {
         const Icon = item.icon;
         const isActive =
           location === item.path ||
-          (item.path === "/dashboard" && (location === "/" || location === ""));
+          (item.path === "/dashboard" && (location === "/" || location === "")) ||
+          (item.path === "/learning-paths" && location.startsWith("/student/abacus"));
 
         return (
           <Link key={item.path} href={item.path}>
@@ -194,28 +200,43 @@ export default function Navigation() {
     </>
   );
 
+  const navUser = getUser();
+  const showAbacusNav = shouldShowAbacusPortalEntry(navUser);
+
   return (
     <>
       {/* Desktop Header - Modern Gradient Theme */}
       <nav className="fixed top-0 left-0 right-0 z-50 bg-[var(--brand-navy)] border-b border-white/10 shadow-lg">
         <div className="max-w-7xl mx-auto px-3 sm:px-4 md:px-5 lg:px-8">
-          <div className="flex justify-between items-center h-16 sm:h-[4.25rem]">
-            <div className="flex items-center space-x-2 sm:space-x-4">
+          <div className="relative flex justify-between items-center h-16 sm:h-[4.25rem]">
+            <div className="flex items-center space-x-2 sm:space-x-4 z-[2]">
               <Link href="/dashboard">
                 <div className="cursor-pointer scale-[0.92] sm:scale-100 origin-left">
                   <ViswamLogo subtitle="Student Portal" variant="light" size="sm" showCompany={false} />
                 </div>
               </Link>
             </div>
+
+            {showAbacusNav ? (
+              <div className="pointer-events-none absolute inset-x-0 top-1/2 z-[1] flex -translate-y-1/2 justify-center px-24">
+                <div className="pointer-events-auto">
+                  <PortalNavButton
+                    portal="abacus"
+                    onClick={() => setLocation(switchToAbacusPortal(navUser?.role))}
+                  />
+                </div>
+              </div>
+            ) : null}
             
             {/* Navigation Links - Modern Design */}
             {!isMobile && (
-              <div className="hidden md:flex items-center gap-1 rounded-xl bg-white/5 p-1 border border-white/10">
+              <div className="hidden md:flex items-center gap-1 rounded-xl bg-white/5 p-1 border border-white/10 z-[2]">
                 {navItems.map((item) => {
                   const Icon = item.icon;
                   const isActive =
           location === item.path ||
-          (item.path === "/dashboard" && (location === "/" || location === ""));
+          (item.path === "/dashboard" && (location === "/" || location === "")) ||
+          (item.path === "/learning-paths" && location.startsWith("/student/abacus"));
 
                   return (
                     <Link key={item.path} href={item.path}>
@@ -240,7 +261,7 @@ export default function Navigation() {
             )}
 
             {/* Right Section - Enhanced */}
-            <div className="flex items-center space-x-3">
+            <div className="flex items-center space-x-3 z-[2]">
               {isMobile ? (
                 <Sheet>
                   <SheetTrigger asChild>
@@ -260,6 +281,14 @@ export default function Navigation() {
                         </div>
                       </Link>
                       <NavContent />
+                      {showAbacusNav ? (
+                        <div className="flex justify-center py-2">
+                          <PortalNavButton
+                            portal="abacus"
+                            onClick={() => setLocation(switchToAbacusPortal(navUser?.role))}
+                          />
+                        </div>
+                      ) : null}
                       <div className="border-t border-slate-200 pt-4">
                         <Button 
                           onClick={handleLogout}

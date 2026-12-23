@@ -274,10 +274,10 @@ if(levelName === "S6")
 return [OPERATIONS.MASTERING, OPERATIONS.MULTIPLY, OPERATIONS.DIVIDE, OPERATIONS.DECIMAL];
 
 if(levelName === "S7")
-return [OPERATIONS.MULTIPLY, OPERATIONS.DECIMAL, OPERATIONS.MASTERING, OPERATIONS.DECIMALMUL];
+return [OPERATIONS.MULTIPLY, OPERATIONS.DECIMAL, OPERATIONS.MASTERING, OPERATIONS.DECIMALMUL, OPERATIONS.DIVIDE];
 
 if(levelName === "S8")
-return [OPERATIONS.DECIMALMUL, OPERATIONS.DECIMALDIVI, OPERATIONS.MULTIPLY, OPERATIONS.DIVIDE, OPERATIONS.BODMAS];
+return [OPERATIONS.DECIMALMUL, OPERATIONS.MULTIPLY, OPERATIONS.DIVIDE, OPERATIONS.BODMAS];
 
 if(levelName === "S9")
 return [OPERATIONS.MULTIPLY, OPERATIONS.DIVIDE, OPERATIONS.BODMAS, OPERATIONS.SQRT, OPERATIONS.PERCENT];
@@ -361,6 +361,12 @@ function buildDivision() {
     };
 }
 
+function isSeniorFractionLevel(category, levelName) {
+  const cat = String(category || '').trim().toLowerCase();
+  const level = String(levelName || '').trim().toLowerCase();
+  return cat === 'seniors' && ['s7', 's8', 's9', 's10'].includes(level);
+}
+
 
 function buildDecimal() {
     // Generates numbers like 12.4 + 5.2
@@ -387,13 +393,16 @@ function buildDecimalmul() {
 }
 
 function buildDecimaldivi() {
-    // Generates numbers like 12.4 + 5.2
-    let n1 = parseFloat((Math.random() * 50 + 10).toFixed(1));
-    let n2 = randInt(2, 9);
+    // Work backward so the quotient is exact (no float rounding drift).
+    const divisor = randInt(2, 9);
+    const quotientTenths = randInt(11, 99); // 1.1 … 9.9
+    const dividendTenths = quotientTenths * divisor;
+    const dividend = dividendTenths / 10;
+    const quotient = quotientTenths / 10;
     return {
-        numbers: [n1, n2],
+        numbers: [dividend, divisor],
         ops: ["÷"],
-        total: parseFloat((n1 / n2).toFixed(1)),
+        total: quotient,
         type: "decimaldivi"
     };
 }
@@ -584,6 +593,9 @@ return buildDecimalmul();
 }
 
 if(topic === OPERATIONS.DECIMALDIVI){
+if(isSeniorFractionLevel(category, levelName)){
+return buildDivision();
+}
 return buildDecimaldivi();
 }
 
@@ -930,8 +942,9 @@ let category = document.getElementById("category").value;
 let selectedOption = document.getElementById("level").selectedOptions[0];
 
 localStorage.setItem("category", category);
-localStorage.setItem("levelName", selectedOption.text);
-localStorage.setItem("levelRank", selectedOption.dataset.rank || selectedOption.value);
+localStorage.setItem("level", selectedOption?.value || "");
+localStorage.setItem("levelName", selectedOption?.value || selectedOption?.text || "");
+localStorage.setItem("levelRank", selectedOption?.dataset?.rank || selectedOption?.value || "");
 
 localStorage.setItem("mode", "practice");
 
@@ -939,6 +952,7 @@ let start = Number(localStorage.getItem("startTime"));
 let timeTaken = Math.floor((Date.now() - start) / 1000);
 
 localStorage.setItem("timeTaken", timeTaken);
+localStorage.removeItem("resultSaved");
 // Redirect
 window.location.href = "/abacus/practice/results";
 
@@ -966,8 +980,9 @@ let category = document.getElementById("category").value;
 let selectedOption = document.getElementById("level").selectedOptions[0];
 
 localStorage.setItem("category", category);
-localStorage.setItem("levelName", selectedOption.text);
-localStorage.setItem("levelRank", selectedOption.dataset.rank || selectedOption.value);
+localStorage.setItem("level", selectedOption?.value || "");
+localStorage.setItem("levelName", selectedOption?.value || selectedOption?.text || "");
+localStorage.setItem("levelRank", selectedOption?.dataset?.rank || selectedOption?.value || "");
 
 localStorage.setItem("mode", "assessment");
 
@@ -975,6 +990,7 @@ let start = Number(localStorage.getItem("startTime"));
 let timeTaken = Math.floor((Date.now() - start) / 1000);
 
 localStorage.setItem("timeTaken", timeTaken);
+localStorage.removeItem("resultSaved");
 // Redirect
 window.location.href = "/abacus/assessment/results";
 

@@ -12,6 +12,8 @@ import {
 } from "@/components/ui/select";
 import { Loader2, Upload, FileText, Plus, ExternalLink, Pencil, Trash2 } from "lucide-react";
 import { API_BASE_URL, getPdfContentPreviewProxyUrl } from "@/lib/api-config";
+import { downloadDocumentFile } from "@/lib/download-document-file";
+import { isDesktopApp } from "@/lib/is-desktop-app";
 import PdfPreviewPanel from "@/components/shared/PdfPreviewPanel";
 import {
   fetchProducts,
@@ -23,9 +25,19 @@ import {
   getProductClassNumbers,
   isLevelBasedProduct,
   normalizeClassNumber,
+  ensureAbacusOttSubjectId,
   type Product,
 } from "@/lib/products";
 import { extractPlainSubjectName } from "@/lib/subject-names";
+import { fetchAbacusCatalog, sanitizeAbacusCatalog, type AbacusCategory } from "@/lib/abacus-api";
+import { isAbacusProductRef } from "@/lib/abacus-product";
+import {
+  abacusOttSelectionLabel,
+  ABACUS_OTT_CURRICULUM_CLASS,
+  buildAbacusCategoryChips,
+  buildAbacusLevelChips,
+  resolveAbacusOttSubjectId,
+} from "@/lib/super-admin/abacus-ott-slots";
 import { useToast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
 
@@ -38,6 +50,14 @@ type ContentRow = {
 };
 
 const CONTENT_TYPES = ["TextBook", "Workbook", "Material", "Audio"] as const;
+
+/** Matches super-admin content upload API (PDF, Office, OpenDocument, audio). */
+const CURRICULUM_FILE_ACCEPT =
+  ".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.odt,.ods,.odp,.mp3,.wav,.ogg,.aac,.m4a,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,audio/*";
+
+function isPdfUploadFile(file: File) {
+  return file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+}
 
 function isPdfContent(fileUrl?: string, type?: string) {
   if (!fileUrl?.trim()) return false;
@@ -118,11 +138,17 @@ export default function ProductCurriculumPanel() {
   const [previewContentId, setPreviewContentId] = useState<string | null>(null);
   const [editingContentId, setEditingContentId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [contentLoading, setContentLoading] = useState(false);
   const [provisioning, setProvisioning] = useState(false);
   const [settingUpSubject, setSettingUpSubject] = useState<string | null>(null);
+  const [abacusCategory, setAbacusCategory] = useState("");
+  const [abacusLevel, setAbacusLevel] = useState("");
+  const [abacusCatalog, setAbacusCatalog] = useState<AbacusCategory[]>([]);
+  const [settingUpAbacusLevel, setSettingUpAbacusLevel] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [savingContent, setSavingContent] = useState(false);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [draftPreviewBlobUrl, setDraftPreviewBlobUrl] = useState<string | null>(null);
   const [contentForm, setContentForm] = useState({
     title: "",
     type: "TextBook" as (typeof CONTENT_TYPES)[number],
@@ -135,6 +161,19 @@ export default function ProductCurriculumPanel() {
     Authorization: `Bearer ${token()}`,
     "Content-Type": "application/json",
   });
+
+  const revokeDraftPreviewBlob = () => {
+    setDraftPreviewBlobUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+  };
+
+  useEffect(() => {
+    return () => {
+      if (draftPreviewBlobUrl) URL.revokeObjectURL(draftPreviewBlobUrl);
+    };
+  }, [draftPreviewBlobUrl]);
 
   useEffect(() => {
     fetchProducts().then((list) => {
@@ -156,7 +195,11 @@ export default function ProductCurriculumPanel() {
       return;
     }
     const product = productList.find((p) => p.code === code);
-    const classNums = product ? getProductClassNumbers(product) : [];
+    const abacus = isAbacusProductRef(code, product?.name);
+    let classNums = product ? getProductClassNumbers(product) : [];
+    if (abacus) {
+      classNums = [ABACUS_OTT_CURRICULUM_CLASS];
+    }
 
     setLoading(true);
     let data = await fetchProductCurriculum(code);
@@ -187,6 +230,7 @@ export default function ProductCurriculumPanel() {
       setCatalogClasses(data.classes);
       setSubjects(data.subjects);
       setSelectedClass((prev) => {
+        if (abacus) return ABACUS_OTT_CURRICULUM_CLASS;
         if (prev && data.classes.some((c) => String(c.classNumber) === prev)) return prev;
         if (classNums.length) return classNums[0];
         return data.classes[0]?.classNumber || "";
@@ -207,19 +251,27 @@ export default function ProductCurriculumPanel() {
   const reloadContents = async () => {
     if (!selectedSubjectId) {
       setContents([]);
+      setContentLoading(false);
       return;
     }
-    const res = await fetch(
-      `${API_BASE_URL}/api/super-admin/content?subject=${selectedSubjectId}&includeInactive=true`,
-      { headers: headers() },
-    );
-    if (res.ok) {
-      const json = await res.json();
-      const rows = (json.data || []).filter(
-        (c: ContentRow & { contentChannel?: string }) =>
-          !c.contentChannel || c.contentChannel === "curriculum",
+    setContentLoading(true);
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/api/super-admin/content?subject=${selectedSubjectId}&includeInactive=true`,
+        { headers: headers() },
       );
-      setContents(rows);
+      if (res.ok) {
+        const json = await res.json();
+        const rows = (json.data || []).filter(
+          (c: ContentRow & { contentChannel?: string }) =>
+            !c.contentChannel || c.contentChannel === "curriculum",
+        );
+        setContents(rows);
+      } else {
+        setContents([]);
+      }
+    } finally {
+      setContentLoading(false);
     }
   };
 
@@ -233,6 +285,7 @@ export default function ProductCurriculumPanel() {
     setEditingContentId(null);
     setContentForm({ title: "", type: "TextBook", description: "", fileUrl: "" });
     setUploadFile(null);
+    revokeDraftPreviewBlob();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reload when subject changes
   }, [selectedSubjectId]);
 
@@ -253,13 +306,56 @@ export default function ProductCurriculumPanel() {
   );
 
   const draftPreviewUrl =
-    contentForm.fileUrl && isPdfContent(contentForm.fileUrl, contentForm.type)
+    draftPreviewBlobUrl ||
+    (contentForm.fileUrl && isPdfContent(contentForm.fileUrl, contentForm.type)
       ? contentForm.fileUrl
-      : "";
+      : "");
 
   const selectedProduct = products.find((p) => p.code === productCode);
+  const isAbacusProduct = isAbacusProductRef(productCode, selectedProduct?.name);
+  const levelBased = isLevelBasedProduct(selectedProduct) && !isAbacusProduct;
+  const slotWord = isAbacusProduct || levelBased ? "Level" : "Class";
+  const slotWordPlural = isAbacusProduct || levelBased ? "levels" : "classes";
+  const tagWord = levelBased ? "category" : "subject";
+  const tagWordPlural = levelBased ? "categories" : "subjects";
+  const formatSlotLabel = (classNumber: string) =>
+    isAbacusProduct || levelBased ? `Level ${classNumber}` : `Class ${classNumber}`;
+
+  useEffect(() => {
+    if (!isAbacusProduct) {
+      setAbacusCatalog([]);
+      setAbacusCategory("");
+      setAbacusLevel("");
+      return;
+    }
+    let cancelled = false;
+    void fetchAbacusCatalog()
+      .then((rows) => {
+        if (!cancelled) setAbacusCatalog(sanitizeAbacusCatalog(rows));
+      })
+      .catch(() => {
+        if (!cancelled) setAbacusCatalog([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAbacusProduct, productCode]);
+
+  const abacusCategoryChips = useMemo(
+    () => (isAbacusProduct ? buildAbacusCategoryChips(abacusCatalog) : []),
+    [isAbacusProduct, abacusCatalog],
+  );
+
+  const abacusLevelChips = useMemo(
+    () =>
+      isAbacusProduct && abacusCategory
+        ? buildAbacusLevelChips(abacusCatalog, abacusCategory)
+        : [],
+    [isAbacusProduct, abacusCatalog, abacusCategory],
+  );
 
   const catalogSubjectNames = useMemo(() => {
+    if (isAbacusProduct) return [];
     const fromClass =
       selectedProduct && selectedClass
         ? getSubjectsForClass(selectedProduct, selectedClass)
@@ -275,10 +371,10 @@ export default function ProductCurriculumPanel() {
       if (n) names.add(n);
     });
     return [...names];
-  }, [selectedProduct, selectedClass, subjects]);
+  }, [isAbacusProduct, selectedProduct, selectedClass, subjects]);
 
   const subjectSlotsForClass = useMemo(() => {
-    if (!selectedClass) return [];
+    if (isAbacusProduct || !selectedClass) return [];
     const provisioned = subjects.filter((s) => String(s.classNumber) === selectedClass);
     const slots = catalogSubjectNames.map((name) => {
       const row = provisioned.find((s) =>
@@ -293,7 +389,95 @@ export default function ProductCurriculumPanel() {
       }
     });
     return slots;
-  }, [catalogSubjectNames, subjects, selectedClass]);
+  }, [catalogSubjectNames, subjects, selectedClass, isAbacusProduct]);
+
+  useEffect(() => {
+    if (isAbacusProduct || !selectedClass || !subjectSlotsForClass.length) return;
+    const provisioned = subjectSlotsForClass.filter((s) => s.provisioned && s.subjectId);
+    const stillValid = provisioned.some((s) => s.subjectId === selectedSubjectId);
+    if (!stillValid) {
+      setSelectedSubjectId(provisioned[0]?.subjectId || null);
+    }
+  }, [selectedClass, subjectSlotsForClass, selectedSubjectId, isAbacusProduct]);
+
+  const abacusCurriculumClass = ABACUS_OTT_CURRICULUM_CLASS;
+
+  const handleAbacusLevelClick = async (level: string) => {
+    setAbacusLevel(level);
+    if (!productCode) return;
+
+    const existingId = resolveAbacusOttSubjectId(
+      subjects,
+      level,
+      abacusCurriculumClass,
+      abacusCategory,
+    );
+    if (existingId) {
+      setSelectedSubjectId(existingId);
+      return;
+    }
+
+    setSettingUpAbacusLevel(level);
+    let linked = await ensureAbacusOttSubjectId(
+      productCode,
+      level,
+      abacusCurriculumClass,
+      abacusCategory,
+    );
+    if (!linked.ok || !linked.subjectId) {
+      const result = await provisionProductCurriculum(productCode, {
+        classNumbers: [abacusCurriculumClass],
+      });
+      if (!result.ok) {
+        setSettingUpAbacusLevel(null);
+        toast({
+          title: "Could not set up level",
+          description: result.message,
+          variant: "destructive",
+        });
+        return;
+      }
+      linked = await ensureAbacusOttSubjectId(
+        productCode,
+        level,
+        abacusCurriculumClass,
+        abacusCategory,
+      );
+    }
+    setSettingUpAbacusLevel(null);
+
+    const data = await fetchProductCurriculum(productCode);
+    if (!data) {
+      toast({
+        title: "Setup incomplete",
+        description: `Could not link ${level}. Re-select this product and try again.`,
+        variant: "destructive",
+      });
+      return;
+    }
+    setCatalogClasses(data.classes);
+    setSubjects(data.subjects);
+    setSelectedClass(abacusCurriculumClass);
+    const subjectId = resolveAbacusOttSubjectId(
+      data.subjects,
+      level,
+      abacusCurriculumClass,
+      abacusCategory,
+    );
+    if (subjectId) {
+      setSelectedSubjectId(subjectId);
+      toast({
+        title: "Ready",
+        description: `${abacusOttSelectionLabel(abacusCategory, level)} is ready for uploads.`,
+      });
+    } else {
+      toast({
+        title: "Setup incomplete",
+        description: `Could not link ${level}. Tap it again after re-selecting the product.`,
+        variant: "destructive",
+      });
+    }
+  };
 
   const handleSubjectClick = async (slot: {
     name: string;
@@ -325,11 +509,14 @@ export default function ProductCurriculumPanel() {
       );
       if (row) {
         setSelectedSubjectId(row._id);
-        toast({ title: "Ready", description: `${slot.name} is set up for Class ${selectedClass}.` });
+        toast({
+          title: "Ready",
+          description: `${slot.name} is set up for ${formatSlotLabel(selectedClass)}.`,
+        });
       } else {
         toast({
-          title: "Run full setup",
-          description: `Click "Create classes & subjects" above, then select ${slot.name} again.`,
+          title: "Setup incomplete",
+          description: `Could not link ${slot.name}. Re-select this product, then tap ${slot.name} again.`,
           variant: "destructive",
         });
       }
@@ -337,24 +524,50 @@ export default function ProductCurriculumPanel() {
   };
 
   const selectedSubject = subjects.find((s) => s._id === selectedSubjectId);
-  const selectedSlot = subjectSlotsForClass.find((s) => s.subjectId === selectedSubjectId);
+  const selectedSlot = isAbacusProduct
+    ? abacusLevel
+      ? {
+          name: abacusOttSelectionLabel(abacusCategory, abacusLevel),
+          subjectId: selectedSubjectId || undefined,
+          provisioned: Boolean(selectedSubjectId),
+        }
+      : undefined
+    : subjectSlotsForClass.find((s) => s.subjectId === selectedSubjectId);
   const handleUploadFile = async () => {
     if (!uploadFile) return;
     setUploading(true);
-    const fd = new FormData();
-    fd.append("file", uploadFile);
-    fd.append("contentType", contentForm.type);
-    const res = await fetch(
-      `${API_BASE_URL}/api/super-admin/content/upload-file?contentType=${encodeURIComponent(contentForm.type)}`,
-      { method: "POST", headers: { Authorization: `Bearer ${token()}` }, body: fd },
-    );
-    setUploading(false);
-    const json = await res.json().catch(() => ({}));
-    if (res.ok && json.fileUrl) {
-      setContentForm((f) => ({ ...f, fileUrl: json.fileUrl }));
-      toast({ title: "File uploaded", description: "Save content to attach to this subject." });
-    } else {
-      toast({ title: "Upload failed", description: json.message, variant: "destructive" });
+    try {
+      const fd = new FormData();
+      fd.append("file", uploadFile);
+      fd.append("contentType", contentForm.type);
+      const res = await fetch(
+        `${API_BASE_URL}/api/super-admin/content/upload-file?contentType=${encodeURIComponent(contentForm.type)}`,
+        { method: "POST", headers: { Authorization: `Bearer ${token()}` }, body: fd },
+      );
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json.fileUrl) {
+        setContentForm((f) => ({ ...f, fileUrl: json.fileUrl }));
+        if (uploadFile && isPdfContent(json.fileUrl, contentForm.type)) {
+          try {
+            revokeDraftPreviewBlob();
+            setDraftPreviewBlobUrl(URL.createObjectURL(uploadFile));
+          } catch (previewErr) {
+            console.error("Draft PDF preview URL failed:", previewErr);
+          }
+        }
+        toast({ title: "File uploaded", description: "Save content to attach to this subject." });
+      } else {
+        toast({ title: "Upload failed", description: json.message || "Try again", variant: "destructive" });
+      }
+    } catch (err) {
+      console.error("Content upload failed:", err);
+      toast({
+        title: "Upload failed",
+        description: err instanceof Error ? err.message : "Network error",
+        variant: "destructive",
+      });
+    } finally {
+      setUploading(false);
     }
   };
 
@@ -362,6 +575,7 @@ export default function ProductCurriculumPanel() {
     setEditingContentId(null);
     setContentForm({ title: "", type: "TextBook", description: "", fileUrl: "" });
     setUploadFile(null);
+    revokeDraftPreviewBlob();
   };
 
   const startEditContent = (row: ContentRow) => {
@@ -377,6 +591,7 @@ export default function ProductCurriculumPanel() {
       fileUrl: row.fileUrl || "",
     });
     setUploadFile(null);
+    revokeDraftPreviewBlob();
   };
 
   const handleDeleteContent = async (contentId: string) => {
@@ -402,7 +617,9 @@ export default function ProductCurriculumPanel() {
 
   const handleSaveContent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedSubjectId || !productCode || !selectedClass) return;
+    if (!selectedSubjectId || !productCode) return;
+    const contentClass = isAbacusProduct ? abacusCurriculumClass : selectedClass;
+    if (!contentClass) return;
     if (!contentForm.title.trim() || !contentForm.fileUrl.trim()) {
       toast({ title: "Title and file required", variant: "destructive" });
       return;
@@ -414,7 +631,10 @@ export default function ProductCurriculumPanel() {
       title: contentForm.title.trim(),
       description: contentForm.description.trim(),
       fileUrl: contentForm.fileUrl,
-      classNumber: selectedClass,
+      classNumber: contentClass,
+      ...(isAbacusProduct
+        ? { abacusCategory, abacusLevel }
+        : {}),
     };
 
     const res = editingContentId
@@ -451,7 +671,12 @@ export default function ProductCurriculumPanel() {
   };
 
   const classNums = selectedProduct ? getProductClassNumbers(selectedProduct) : [];
-  const subjectCount = selectedProduct ? getProductCatalogTags(selectedProduct).length : 0;
+  const subjectCount = isAbacusProduct
+    ? abacusCatalog.length
+    : selectedProduct
+      ? getProductCatalogTags(selectedProduct).length
+      : 0;
+  const uploadStepNumber = 3;
 
   const showPreview =
     (previewContent?.fileUrl && isPdfContent(previewContent.fileUrl, previewContent.type)) ||
@@ -470,6 +695,8 @@ export default function ProductCurriculumPanel() {
                 setProductCode(v === "_" ? "" : v);
                 setSelectedClass("");
                 setSelectedSubjectId(null);
+                setAbacusCategory("");
+                setAbacusLevel("");
               }}
             >
               <SelectTrigger className="h-11 text-base">
@@ -494,16 +721,16 @@ export default function ProductCurriculumPanel() {
                 </span>
               ) : (
                 <>
-                  {classNums.length > 0 && (
+                  {(!isAbacusProduct && classNums.length > 0) && (
                     <span className="text-sm text-slate-600">
                       <span className="font-semibold text-[var(--brand-navy)]">{classNums.length}</span>{" "}
-                      {selectedProduct && isLevelBasedProduct(selectedProduct) ? "levels" : "classes"}
+                      {levelBased ? "levels" : "classes"}
                     </span>
                   )}
                   {subjectCount > 0 && (
                     <span className="text-sm text-slate-600">
                       <span className="font-semibold text-[var(--brand-navy)]">{subjectCount}</span>{" "}
-                      subjects
+                      {isAbacusProduct ? "categories" : tagWordPlural}
                     </span>
                   )}
                 </>
@@ -519,30 +746,101 @@ export default function ProductCurriculumPanel() {
         </div>
       ) : (
         <>
-          {/* Classes — horizontal */}
+          {isAbacusProduct ? (
+            <>
+              <section>
+                <StepLabel n={1} label="Pick a category" />
+                {abacusCategoryChips.length === 0 ? (
+                  <p className="text-sm text-slate-500">
+                    No Abacus categories found. Add them under Products → Abacus practice catalog.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-2.5">
+                    {abacusCategoryChips.map((chip) => (
+                      <SelectionPill
+                        key={chip.key}
+                        active={abacusCategory === chip.id}
+                        onClick={() => {
+                          setAbacusCategory(chip.id);
+                          setAbacusLevel("");
+                          setSelectedSubjectId(null);
+                        }}
+                      >
+                        {chip.label}
+                      </SelectionPill>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {abacusCategory ? (
+                <section>
+                  <StepLabel n={2} label={`Pick a level · ${abacusCategory}`} />
+                  {abacusLevelChips.length === 0 ? (
+                    <p className="text-sm text-slate-500">No levels in this category yet.</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2.5">
+                      {abacusLevelChips.map((chip) => {
+                        const provisioned = Boolean(
+                          resolveAbacusOttSubjectId(
+                            subjects,
+                            chip.id,
+                            abacusCurriculumClass,
+                            abacusCategory,
+                          ),
+                        );
+                        const isSettingUp = settingUpAbacusLevel === chip.id;
+                        const active = abacusLevel === chip.id && provisioned;
+                        return (
+                          <SelectionPill
+                            key={chip.key}
+                            active={active}
+                            disabled={isSettingUp}
+                            onClick={() => void handleAbacusLevelClick(chip.id)}
+                            className={cn(
+                              !provisioned && !isSettingUp && "border-amber-300 bg-amber-50 text-amber-950",
+                              active && "ring-2 ring-[var(--brand-emerald)]/50",
+                            )}
+                          >
+                            {isSettingUp ? (
+                              <Loader2 className="h-4 w-4 animate-spin inline mr-1" />
+                            ) : null}
+                            {chip.label}
+                            {!provisioned && !isSettingUp ? (
+                              <span className="ml-1.5 text-xs opacity-80">· tap to set up</span>
+                            ) : null}
+                          </SelectionPill>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              ) : null}
+            </>
+          ) : (
           <section>
             <StepLabel
               n={1}
-              label={
-                selectedProduct && isLevelBasedProduct(selectedProduct)
-                  ? "Pick a level"
-                  : "Pick a class"
-              }
+              label={levelBased ? "Pick a level" : "Pick a class"}
             />
             {loading || provisioning ? (
               <div className="flex items-center gap-2 py-4 text-slate-500">
                 <Loader2 className="h-5 w-5 animate-spin" />
-                <span className="text-sm">Loading classes…</span>
+                <span className="text-sm">Loading {slotWordPlural}…</span>
               </div>
             ) : catalogClasses.length === 0 ? (
               <p className="text-sm text-slate-500 py-2">
                 {getProductClassNumbers(selectedProduct!).length === 0
-                  ? "Add classes on the Products page first."
+                  ? levelBased
+                    ? "Add levels on the Products page first."
+                    : "Add classes on the Products page first."
                   : "Save catalog on the Products page, then re-select this product."}
               </p>
             ) : (
               <div className="flex flex-wrap gap-2.5">
-                {catalogClasses.map((c) => (
+                {[...catalogClasses]
+                  .sort((a, b) => Number(a.classNumber) - Number(b.classNumber))
+                  .map((c) => (
                   <SelectionPill
                     key={c._id}
                     active={selectedClass === c.classNumber}
@@ -551,19 +849,30 @@ export default function ProductCurriculumPanel() {
                       setSelectedSubjectId(null);
                     }}
                   >
-                    {c.label}
+                    {levelBased
+                      ? formatSlotLabel(c.classNumber)
+                      : c.label || formatSlotLabel(c.classNumber)}
                   </SelectionPill>
                 ))}
               </div>
             )}
           </section>
+          )}
 
-          {/* Subjects — horizontal */}
-          {selectedClass ? (
+          {selectedClass && !isAbacusProduct ? (
             <section>
-              <StepLabel n={2} label={`Pick a subject · Class ${selectedClass}`} />
+              <StepLabel
+                n={2}
+                label={
+                  levelBased
+                    ? `Pick a category · ${formatSlotLabel(selectedClass)}`
+                    : `Pick a subject · ${formatSlotLabel(selectedClass)}`
+                }
+              />
               {subjectSlotsForClass.length === 0 ? (
-                <p className="text-sm text-slate-500">No subjects for this class yet.</p>
+                <p className="text-sm text-slate-500">
+                  No {tagWordPlural} for this {slotWord.toLowerCase()} yet.
+                </p>
               ) : (
                 <div className="flex flex-wrap gap-2.5">
                   {subjectSlotsForClass.map((slot) => {
@@ -583,7 +892,7 @@ export default function ProductCurriculumPanel() {
                         {isSettingUp ? (
                           <Loader2 className="h-4 w-4 animate-spin inline mr-1" />
                         ) : null}
-                        {slot.name}
+                        {extractPlainSubjectName(slot.name) || slot.name}
                         {!slot.provisioned && !isSettingUp ? (
                           <span className="ml-1.5 text-xs opacity-80">· tap to set up</span>
                         ) : null}
@@ -598,7 +907,7 @@ export default function ProductCurriculumPanel() {
           {/* Workspace: upload + preview side by side */}
           {selectedSubjectId ? (
             <section className="space-y-6">
-              <StepLabel n={3} label="Upload & preview" />
+              <StepLabel n={uploadStepNumber} label="Upload & preview" />
 
               <div
                 className={cn(
@@ -613,7 +922,12 @@ export default function ProductCurriculumPanel() {
                       {selectedSlot?.name || extractPlainSubjectName(selectedSubject?.name || "")}
                     </p>
                     <p className="text-sm text-slate-500 mt-1">
-                      {productLabel(productCode, products)} · Class {selectedClass}
+                      {productLabel(productCode, products)}
+                      {isAbacusProduct && abacusCategory && abacusLevel
+                        ? ` · ${abacusOttSelectionLabel(abacusCategory, abacusLevel)}`
+                        : selectedClass
+                          ? ` · ${formatSlotLabel(selectedClass)}`
+                          : ""}
                     </p>
                   </div>
 
@@ -624,8 +938,12 @@ export default function ProductCurriculumPanel() {
                         className="h-11"
                         value={contentForm.title}
                         onChange={(e) => setContentForm((f) => ({ ...f, title: e.target.value }))}
-                        placeholder="Chapter 1"
+                        placeholder="Enter chapter title (e.g. Chapter 1)"
+                        autoFocus={!editingContentId}
                       />
+                      <p className="text-xs text-slate-500">
+                        Enter your own title before saving — it is not taken from the file name.
+                      </p>
                     </div>
                     <div className="grid grid-cols-2 gap-4">
                       <div className="space-y-2">
@@ -652,13 +970,20 @@ export default function ProductCurriculumPanel() {
                         </Select>
                       </div>
                       <div className="space-y-2 col-span-2">
-                        <Label>PDF or audio file</Label>
+                        <Label>Document or audio file</Label>
                         <div className="flex flex-col sm:flex-row gap-2">
                           <Input
                             type="file"
-                            accept=".pdf,.mp3,.wav,application/pdf,audio/*"
+                            accept={CURRICULUM_FILE_ACCEPT}
                             className="h-11 flex-1"
-                            onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
+                            onChange={(e) => {
+                              revokeDraftPreviewBlob();
+                              const file = e.target.files?.[0] || null;
+                              setUploadFile(file);
+                              if (file && isPdfUploadFile(file)) {
+                                setDraftPreviewBlobUrl(URL.createObjectURL(file));
+                              }
+                            }}
                           />
                           <Button
                             type="button"
@@ -675,6 +1000,15 @@ export default function ProductCurriculumPanel() {
                             Upload
                           </Button>
                         </div>
+                        <p className="text-xs text-slate-500">
+                          PDF, Excel (.xlsx/.xls), Word, PowerPoint, or audio. PDFs can be previewed
+                          here after upload.
+                        </p>
+                        {uploadFile && !contentForm.fileUrl ? (
+                          <p className="text-xs text-slate-600">
+                            Selected: <span className="font-medium">{uploadFile.name}</span>
+                          </p>
+                        ) : null}
                         {contentForm.fileUrl ? (
                           <p className="text-xs text-emerald-700">File ready to save</p>
                         ) : null}
@@ -715,11 +1049,25 @@ export default function ProductCurriculumPanel() {
                         >
                           Cancel
                         </Button>
-                      ) : null}
+                      ) : (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="h-11"
+                          onClick={resetContentForm}
+                        >
+                          Clear form
+                        </Button>
+                      )}
                     </div>
                   </form>
 
-                  {contents.length > 0 ? (
+                  {contentLoading ? (
+                    <div className="flex items-center gap-2 py-6 text-sm text-slate-500">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Loading chapters…
+                    </div>
+                  ) : contents.length > 0 ? (
                     <div className="pt-4 border-t border-slate-100 space-y-3">
                       <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
                         Chapters in this subject
@@ -742,6 +1090,11 @@ export default function ProductCurriculumPanel() {
                             >
                               <FileText className="h-4 w-4 shrink-0 opacity-50" />
                               <span className="truncate">{c.title}</span>
+                              {(c as { superAdminUsername?: string }).superAdminUsername ? (
+                                <span className="text-[10px] text-emerald-700 shrink-0">
+                                  · {(c as { superAdminUsername?: string }).superAdminUsername}
+                                </span>
+                              ) : null}
                             </button>
                             <Button
                               type="button"
@@ -755,9 +1108,9 @@ export default function ProductCurriculumPanel() {
                             </Button>
                             <Button
                               type="button"
-                              variant="ghost"
+                              variant="destructive"
                               size="sm"
-                              className="h-8 shrink-0 text-red-600 hover:text-red-700 hover:bg-red-50"
+                              className="h-8 shrink-0"
                               onClick={() => void handleDeleteContent(c._id)}
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -792,12 +1145,17 @@ export default function ProductCurriculumPanel() {
                           onClick={() => {
                             const url = previewContent?.fileUrl || draftPreviewUrl;
                             const title = previewContent?.title || contentForm.title;
+                            // Electron denies window.open — keep preview in-app / download instead.
+                            if (isDesktopApp()) {
+                              if (url) void downloadDocumentFile(url, title || "document.pdf");
+                              return;
+                            }
                             const target = getPdfContentPreviewProxyUrl(url, title);
                             if (target) window.open(target, "_blank", "noopener,noreferrer");
                           }}
                         >
                           <ExternalLink className="h-4 w-4 mr-1.5" />
-                          Full screen
+                          {isDesktopApp() ? "Download" : "Full screen"}
                         </Button>
                         {previewContent ? (
                           <>
@@ -813,9 +1171,9 @@ export default function ProductCurriculumPanel() {
                             </Button>
                             <Button
                               type="button"
-                              variant="outline"
+                              variant="destructive"
                               size="sm"
-                              className="rounded-full text-red-600 border-red-200 hover:bg-red-50"
+                              className="rounded-full"
                               onClick={() => void handleDeleteContent(previewContent._id)}
                             >
                               <Trash2 className="h-4 w-4 mr-1.5" />
@@ -855,10 +1213,12 @@ export default function ProductCurriculumPanel() {
                       size="sm"
                       onClick={() => {
                         const url = previewContent?.fileUrl || draftPreviewUrl;
-                        const target = getPdfContentPreviewProxyUrl(
-                          url,
-                          previewContent?.title || contentForm.title,
-                        );
+                        const title = previewContent?.title || contentForm.title;
+                        if (isDesktopApp()) {
+                          if (url) void downloadDocumentFile(url, title || "document.pdf");
+                          return;
+                        }
+                        const target = getPdfContentPreviewProxyUrl(url, title);
                         if (target) window.open(target, "_blank");
                       }}
                     >
@@ -872,6 +1232,10 @@ export default function ProductCurriculumPanel() {
                 </div>
               ) : null}
             </section>
+          ) : isAbacusProduct ? (
+            <p className="text-sm text-slate-500 py-8 text-center rounded-2xl bg-slate-50 border border-slate-100">
+              Select a category and level above to upload and preview content.
+            </p>
           ) : selectedClass ? (
             <p className="text-sm text-slate-500 py-8 text-center rounded-2xl bg-slate-50 border border-slate-100">
               Select a subject above to upload and preview content.

@@ -208,9 +208,9 @@ if(levelName === "S3") return [OPERATIONS.MASTERING];
 if(levelName === "S4") return [OPERATIONS.MASTERING, OPERATIONS.MULTIPLY];
 if(levelName === "S5") return [OPERATIONS.DIVIDE];
 if(levelName === "S6") return [OPERATIONS.DECIMAL];
-if(levelName === "S7") return [OPERATIONS.DECIMALMUL];
-if(levelName === "S8") return [OPERATIONS.BODMAS];
-if(levelName === "S9") return [OPERATIONS.SQRT, OPERATIONS.PERCENT];
+if(levelName === "S7") return [OPERATIONS.DECIMALMUL, OPERATIONS.DIVIDE];
+if(levelName === "S8") return [OPERATIONS.BODMAS, OPERATIONS.DIVIDE];
+if(levelName === "S9") return [OPERATIONS.SQRT, OPERATIONS.PERCENT, OPERATIONS.DIVIDE];
 if(levelName === "S10") return [OPERATIONS.RANDOM];
 
 }
@@ -312,7 +312,7 @@ function buildMultiplication(){
 
     return {
         numbers: [num1, num2],
-        ops: ["Ã—"],
+        ops: ["×"],
         total: num1 * num2,
         type: "mul"
     };
@@ -327,7 +327,7 @@ let dividend = quotient * divisor;
 
 return{
 numbers:[dividend,divisor],
-ops:["Ã·"],
+ops:["÷"],
 total:quotient,
 type:"divi"
 };
@@ -355,7 +355,7 @@ let n2=Math.floor(Math.random()*8)+2;
 
 return{
 numbers:[n1,n2],
-ops:["Ã—"],
+ops:["×"],
 total:parseFloat((n1*n2).toFixed(1)),
 type:"decimalmul"
 };
@@ -364,13 +364,16 @@ type:"decimalmul"
 
 function buildDecimaldivi(){
 
-let n1=parseFloat((Math.random()*50+10).toFixed(1));
-let n2=Math.floor(Math.random()*8)+2;
+const divisor=Math.floor(Math.random()*8)+2;
+const quotientTenths=Math.floor(Math.random()*89)+11; // 1.1 … 9.9
+const dividendTenths=quotientTenths*divisor;
+const dividend=dividendTenths/10;
+const quotient=quotientTenths/10;
 
 return{
-numbers:[n1,n2],
-ops:["Ã·"],
-total:parseFloat((n1/n2).toFixed(1)),
+numbers:[dividend,divisor],
+ops:["÷"],
+total:quotient,
 type:"decimaldivi"
 };
 
@@ -389,11 +392,11 @@ if(op1==="-" && a<b){
 
 let bracketValue = op1==="+" ? a+b : a-b;
 
-let op2 = Math.random()<0.5?"Ã—":"Ã·";
+let op2 = Math.random()<0.5?"×":"÷";
 
 let c;
 
-if(op2==="Ã·"){
+if(op2==="÷"){
 
 let divisors=[];
 
@@ -404,7 +407,7 @@ divisors.push(i);
 }
 
 if(divisors.length===0){
-op2="Ã—";
+op2="×";
 c=Math.floor(Math.random()*4)+2;
 }
 else{
@@ -417,7 +420,7 @@ c=Math.floor(Math.random()*4)+2;
 
 }
 
-let total = op2==="Ã—" ? bracketValue*c : bracketValue/c;
+let total = op2==="×" ? bracketValue*c : bracketValue/c;
 
 return{
 numbers:[a,b,c],
@@ -440,7 +443,7 @@ let num=rand(squares);
 
 return{
 numbers:[num],
-ops:["âˆš"],
+ops:["√"],
 total:Math.sqrt(num),
 type:"sqrt"
 };
@@ -607,6 +610,7 @@ function generateQuestions(){
     localStorage.removeItem("answers");
     localStorage.removeItem("userAnswers");
     localStorage.removeItem("score");
+    localStorage.removeItem("resultSaved");
 
     let category = document.getElementById("category").value;
     let levelName = document.getElementById("level").value;
@@ -662,13 +666,22 @@ function checkAnswers(){
     }
 
     // STORE
+    localStorage.removeItem("resultSaved");
     localStorage.setItem("userAnswers", JSON.stringify(userAnswers));
     localStorage.setItem("score", score);
 
-    localStorage.setItem("category", document.getElementById("category").value);
-    localStorage.setItem("level", document.getElementById("level").value);
+    const categoryEl = document.getElementById("category");
+    const levelEl = document.getElementById("level");
+    const selectedLevel = levelEl?.selectedOptions?.[0];
 
-    // ðŸ”¥ MODE HANDLING (IMPORTANT)
+    localStorage.setItem("category", categoryEl?.value || "");
+    localStorage.setItem("level", levelEl?.value || "");
+    localStorage.setItem(
+      "levelName",
+      levelEl?.value || selectedLevel?.textContent || "",
+    );
+    localStorage.setItem("levelRank", selectedLevel?.dataset?.rank || levelEl?.value || "0");
+
     localStorage.setItem("mode", "physical-practice");
 
     // REDIRECT

@@ -1,10 +1,30 @@
 import { ABACUS_API_BASE_URL } from '@/lib/api-config';
 import { isAbacusPortalSession } from '@/lib/abacus-auth';
+import { getUser } from '@/lib/auth-utils';
+import { isLmsAbacusEmbed } from '@/lib/product-access';
 
 export type AbacusCategory = {
   name: string;
   levels: string[];
 };
+
+const INVALID_CATALOG_LEVELS = new Set(['l1']);
+
+/** Drop mistaken levels (category names reused as levels, legacy L1). */
+export function sanitizeAbacusCatalog(categories: AbacusCategory[]): AbacusCategory[] {
+  const categoryNames = new Set(
+    categories.map((c) => c.name.trim().toLowerCase()).filter(Boolean),
+  );
+  return categories.map((c) => ({
+    name: c.name,
+    levels: (c.levels || []).filter((level) => {
+      const norm = level.trim();
+      if (!norm) return false;
+      const lower = norm.toLowerCase();
+      return !categoryNames.has(lower) && !INVALID_CATALOG_LEVELS.has(lower);
+    }),
+  }));
+}
 
 export type AbacusSchool = {
   id: string;
@@ -16,8 +36,35 @@ export type AbacusSchool = {
   pin: string;
   schoolDetails: Record<string, string>;
   notes: string;
+  category?: string;
+  level?: string;
+  lmsAdminId?: string;
   isActive: boolean;
   stats?: { teachers: number; students: number };
+};
+
+export type CreateAbacusSchoolInput = {
+  name: string;
+  schoolCode: string;
+  category: string;
+  level: string;
+  username?: string;
+  password: string;
+};
+
+export type CreateAbacusSchoolResult = AbacusSchool & {
+  teacherLogin?: { username: string; email: string };
+};
+
+export type UpdateAbacusSchoolInput = {
+  name?: string;
+  category?: string;
+  level?: string;
+  contactPerson?: string;
+  phone?: string;
+  place?: string;
+  pin?: string;
+  notes?: string;
 };
 
 export type AbacusTeacher = {
@@ -55,6 +102,9 @@ export type AbacusTeacherStudentCandidate = {
   assigned: boolean;
   teacherId?: string | null;
   teacherName?: string;
+  /** False when student level is above the teacher ceiling. */
+  eligible?: boolean;
+  ineligibleReason?: string;
 };
 
 function authHeaders(): HeadersInit {
@@ -64,14 +114,21 @@ function authHeaders(): HeadersInit {
   };
 }
 
+/** Empty base = same-origin `/api` (desktop exe proxy, Vercel production). */
+function abacusApiUrl(apiPrefix: string, path: string): string {
+  const base = ABACUS_API_BASE_URL.replace(/\/$/, '');
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  const full = `${apiPrefix}${normalized}`;
+  return base ? `${base}${full}` : full;
+}
+
 async function abacusPortalFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  if (!isAbacusPortalSession()) {
+  const token = localStorage.getItem('authToken');
+  const lmsEmbed = isLmsAbacusEmbed(getUser());
+  if (!token || (!isAbacusPortalSession() && !lmsEmbed)) {
     throw new Error('Abacus portal session required');
   }
-  if (!ABACUS_API_BASE_URL) {
-    throw new Error('Abacus API URL is not configured (VITE_ABACUS_API_URL)');
-  }
-  const res = await fetch(`${ABACUS_API_BASE_URL}/api${path}`, {
+  const res = await fetch(abacusApiUrl('/api', path), {
     ...init,
     headers: {
       ...authHeaders(),
@@ -125,6 +182,9 @@ export type AbacusStudentDashboard = {
 
 export type AbacusPracticeResult = {
   id: string;
+  username?: string;
+  studentId?: string;
+  studentName?: string;
   mode: string;
   category: string;
   level_name: string;
@@ -167,6 +227,7 @@ export type AbacusPortalProfile = {
     phone?: string;
     userRank?: number;
     accessSummary?: string;
+    isSchoolLogin?: boolean;
   };
   school: { id: string; name: string; schoolCode: string; place?: string } | null;
   student: {
@@ -177,17 +238,54 @@ export type AbacusPortalProfile = {
     category: string;
     level: string;
     rank: number;
+    accessSummary?: string;
     role: string;
   };
   students?: Array<{
     id: string;
     fullName: string;
     email: string;
+    username?: string;
     className: string;
     category: string;
     level: string;
+    teacherId?: string | null;
+    assigned?: boolean;
+    practice?: {
+      totalAttempts: number;
+      assessments: number;
+      avgScore: number;
+      latestScore: number | null;
+      latestTotal: number | null;
+      latestMode: string | null;
+      latestAt: string | null;
+      results?: AbacusPracticeResult[];
+    };
   }>;
-  stats?: { students: number };
+  teachers?: Array<{
+    id: string;
+    fullName: string;
+    email: string;
+    username?: string;
+    category: string;
+    level: string;
+  }>;
+  stats?: { students: number; teachers?: number; assignedStudents?: number };
+};
+
+export type AbacusPortalCatalogLevel = {
+  level_name: string;
+  level_rank: number;
+  Dropdown_names?: string;
+};
+
+export type AbacusPortalCatalogCategory = {
+  category: string;
+  levels: AbacusPortalCatalogLevel[];
+};
+
+export type AbacusPortalCatalog = {
+  categories: AbacusPortalCatalogCategory[];
 };
 
 export async function fetchAbacusPortalMe(): Promise<AbacusPortalProfile> {
@@ -195,9 +293,40 @@ export async function fetchAbacusPortalMe(): Promise<AbacusPortalProfile> {
   return json.data;
 }
 
-export async function fetchAbacusPracticeResults(): Promise<AbacusPracticeResult[]> {
-  const json = await abacusPortalFetch<{ data: AbacusPracticeResult[] }>('/portal/results');
+export async function fetchAbacusPortalCatalog(): Promise<AbacusPortalCatalog> {
+  const json = await abacusPortalFetch<{ data: AbacusPortalCatalog }>('/portal/catalog');
+  return json.data;
+}
+
+export async function fetchAbacusPracticeResults(options?: {
+  roster?: boolean;
+  studentId?: string;
+}): Promise<AbacusPracticeResult[]> {
+  const params = new URLSearchParams();
+  if (options?.roster) params.set('roster', '1');
+  if (options?.studentId) params.set('studentId', options.studentId);
+  const qs = params.toString();
+  const json = await abacusPortalFetch<{ data: AbacusPracticeResult[] }>(
+    `/portal/results${qs ? `?${qs}` : ''}`,
+  );
   return json.data || [];
+}
+
+export async function saveAbacusPracticeResult(body: {
+  mode: string;
+  category: string;
+  level_name: string;
+  level_rank: number;
+  score: number;
+  total: number;
+  time_taken?: number | null;
+  question_set_id?: string;
+}): Promise<{ id: string }> {
+  const json = await abacusPortalFetch<{ data: { id: string } }>('/portal/results', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  return json.data;
 }
 
 export async function fetchAbacusTeacherDashboard(): Promise<AbacusTeacherDashboard> {
@@ -206,7 +335,7 @@ export async function fetchAbacusTeacherDashboard(): Promise<AbacusTeacherDashbo
 }
 
 export async function fetchAbacusStudentDashboard(): Promise<AbacusStudentDashboard> {
-  const json = await abacusPortalFetch<{ data: AbacusStudentDashboard }>('/student/dashboard');
+  const json = await abacusPortalFetch<{ data: AbacusStudentDashboard }>('/portal/student/dashboard');
   return json.data;
 }
 
@@ -229,10 +358,7 @@ export async function fetchAbacusQuestionSet(id: string): Promise<AbacusQuestion
 }
 
 async function abacusFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  if (!ABACUS_API_BASE_URL) {
-    throw new Error('Abacus API URL is not configured (VITE_ABACUS_API_URL)');
-  }
-  const res = await fetch(`${ABACUS_API_BASE_URL}/api/abacus${path}`, {
+  const res = await fetch(abacusApiUrl('/api/abacus', path), {
     ...init,
     headers: {
       ...authHeaders(),
@@ -277,21 +403,48 @@ export function isAbacusLogin(login: string): boolean {
   return ABACUS_STUDENT_LOGIN.test(bare) || ABACUS_TEACHER_LOGIN.test(bare);
 }
 
+/** Generated Abacus usernames or legacy @abacus.com — try Abacus API before LMS. */
+export function shouldPreferAbacusLogin(login: string): boolean {
+  const raw = String(login || '').trim();
+  if (/@abacus\.com$/i.test(raw)) return true;
+  return isAbacusLogin(login);
+}
+
+/** After LMS rejects login, try Abacus for bare usernames (incl. legacy @abacus.com). */
+export function shouldTryAbacusAfterLmsFailure(login: string): boolean {
+  const raw = String(login || '').trim();
+  if (!raw) return false;
+  if (raw.includes('@') && !/@abacus\.com$/i.test(raw)) return false;
+  return true;
+}
+
 /** Login via standalone Abacus backend. */
 export async function abacusLogin(loginId: string, password: string) {
-  if (!ABACUS_API_BASE_URL) {
-    throw new Error('Abacus API URL is not configured');
-  }
   const id = normalizeAbacusLoginId(loginId);
-  const res = await fetch(`${ABACUS_API_BASE_URL}/api/auth/login`, {
+  const pwd = String(password || '').trim();
+  if (!id || !pwd) {
+    throw new Error('Username and password are required');
+  }
+  const res = await fetch(abacusApiUrl('/api', '/auth/login'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
-    body: JSON.stringify({ username: id, email: id, password }),
+    body: JSON.stringify({ username: id, email: id, password: pwd }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({} as { message?: string }));
   if (!res.ok) {
-    throw new Error(data.message || 'Login failed');
+    const msg = data.message || 'Login failed';
+    if (msg === 'Email and password are required' || msg === 'User not found') {
+      throw new Error(
+        'Login failed. Check your username and password, or contact your administrator.',
+      );
+    }
+    if (msg === 'Invalid credentials') {
+      throw new Error(
+        'Invalid username or password. Use the exact Abacus username from Abacus Management and the password set when the account was created.',
+      );
+    }
+    throw new Error(msg);
   }
   return data as { success: boolean; token: string; user: Record<string, unknown> };
 }
@@ -302,7 +455,7 @@ export function isAbacusEmail(email: string): boolean {
 
 export async function fetchAbacusCatalog(): Promise<AbacusCategory[]> {
   const json = await abacusFetch<{ data: AbacusCategory[] }>('/catalog');
-  return json.data || [];
+  return sanitizeAbacusCatalog(json.data || []);
 }
 
 export async function addAbacusCategory(name: string): Promise<AbacusCategory[]> {
@@ -310,7 +463,7 @@ export async function addAbacusCategory(name: string): Promise<AbacusCategory[]>
     method: 'POST',
     body: JSON.stringify({ name }),
   });
-  return json.data || [];
+  return sanitizeAbacusCatalog(json.data || []);
 }
 
 export async function addAbacusLevel(category: string, level: string): Promise<AbacusCategory[]> {
@@ -318,7 +471,7 @@ export async function addAbacusLevel(category: string, level: string): Promise<A
     method: 'POST',
     body: JSON.stringify({ category, level }),
   });
-  return json.data || [];
+  return sanitizeAbacusCatalog(json.data || []);
 }
 
 export async function fetchAbacusSchools(): Promise<AbacusSchool[]> {
@@ -326,12 +479,70 @@ export async function fetchAbacusSchools(): Promise<AbacusSchool[]> {
   return json.data || [];
 }
 
-export async function createAbacusSchool(body: Partial<AbacusSchool>): Promise<AbacusSchool> {
-  const json = await abacusFetch<{ data: AbacusSchool }>('/schools', {
+export async function fetchAbacusSchool(id: string): Promise<AbacusSchool> {
+  const json = await abacusFetch<{ data: AbacusSchool }>(`/schools/${id}`);
+  return json.data;
+}
+
+export async function fetchAbacusSchoolByLmsAdmin(lmsAdminId: string): Promise<AbacusSchool | null> {
+  const json = await abacusFetch<{ data: AbacusSchool | null }>(
+    `/schools/by-lms-admin/${encodeURIComponent(lmsAdminId)}`,
+  );
+  return json.data ?? null;
+}
+
+export async function upsertAbacusSchoolForLmsAdmin(
+  lmsAdminId: string,
+  body: { category: string; level: string },
+): Promise<AbacusSchool> {
+  const json = await abacusFetch<{ data: AbacusSchool }>(
+    `/schools/by-lms-admin/${encodeURIComponent(lmsAdminId)}`,
+    { method: 'PUT', body: JSON.stringify(body) },
+  );
+  return json.data;
+}
+
+export async function fetchPreviewSchoolLoginUsername(
+  name: string,
+  schoolCode: string,
+  role: 'teacher' | 'student' = 'teacher',
+): Promise<string> {
+  const params = new URLSearchParams({
+    name: name.trim(),
+    schoolCode: schoolCode.trim().toUpperCase(),
+    role,
+  });
+  const json = await abacusFetch<{ data?: { username?: string } }>(
+    `/preview-login-username?${params.toString()}`,
+  );
+  const username = String(json.data?.username || '').trim();
+  if (!username) throw new Error('Username preview unavailable');
+  return username;
+}
+
+export async function createAbacusSchool(body: CreateAbacusSchoolInput): Promise<CreateAbacusSchoolResult> {
+  const payload = { ...body };
+  if (!payload.username?.trim()) delete payload.username;
+  const json = await abacusFetch<{ data: CreateAbacusSchoolResult }>('/schools', {
     method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return json.data;
+}
+
+export async function updateAbacusSchool(
+  id: string,
+  body: UpdateAbacusSchoolInput,
+): Promise<AbacusSchool> {
+  const json = await abacusFetch<{ data: AbacusSchool }>(`/schools/${id}`, {
+    method: 'PUT',
     body: JSON.stringify(body),
   });
   return json.data;
+}
+
+export async function deleteAbacusSchool(id: string): Promise<void> {
+  await abacusFetch(`/schools/${id}`, { method: 'DELETE' });
 }
 
 export async function fetchAbacusTeachers(schoolId: string): Promise<AbacusTeacher[]> {
@@ -445,6 +656,26 @@ export async function deleteAbacusStudent(id: string): Promise<void> {
 export function abacusDisplayUsername(person: { username?: string; email?: string }): string {
   if (person.username) return person.username;
   return normalizeAbacusLoginId(String(person.email || '')) || String(person.email || '').trim();
+}
+
+/** Match LMS teacher login to an Abacus teacher roster row. */
+export function matchAbacusTeacherByLmsLogin(
+  abacusTeachers: AbacusTeacher[],
+  lmsTeacher: { username?: string; email?: string },
+): AbacusTeacher | null {
+  const keys = new Set(
+    [lmsTeacher.username, lmsTeacher.email]
+      .map((v) => normalizeAbacusLoginId(String(v || '')))
+      .filter(Boolean),
+  );
+  if (!keys.size) return null;
+  return (
+    abacusTeachers.find((t) => {
+      const u = normalizeAbacusLoginId(String(t.username || ''));
+      const e = normalizeAbacusLoginId(String(t.email || ''));
+      return (u && keys.has(u)) || (e && keys.has(e));
+    }) || null
+  );
 }
 
 /** First 4 letters of school name (uppercase). */

@@ -2,6 +2,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import Navigation from "@/components/navigation";
+import { isDesktopApp } from "@/lib/is-desktop-app";
+import { cn } from "@/lib/utils";
 import { 
   BookOpen, 
   Clock, 
@@ -12,11 +14,32 @@ import {
   Loader2,
 } from "lucide-react";
 import { Link, useLocation } from "wouter";
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, lazy, Suspense } from "react";
 import { LearningRoadmap, StudentBottomNav, SubjectJourneyCard, type RoadmapStage } from "@/components/learning-ecosystem";
 import { API_BASE_URL } from "@/lib/api-config";
 import { getStudentDisplayName } from "@/lib/auth-utils";
 import { extractPlainSubjectName } from "@/lib/subject-names";
+import { ProgramsBrowseLoading } from "@/components/super-admin/StreamingLearningPathsBrowse";
+
+const StudentLearningPathsStreaming = lazy(
+  () => import("@/components/desktop/student/StudentLearningPathsStreaming"),
+);
+
+function LearningPathsDesktop() {
+  return (
+    <div className={cn("viswam-student-app pb-20")}>
+      <Suspense
+        fallback={
+          <div className="vd-content flex min-h-[calc(100dvh-5rem)] flex-col px-4 pb-28 pt-3 sm:px-6">
+            <ProgramsBrowseLoading label="Loading My Programs…" />
+          </div>
+        }
+      >
+        <StudentLearningPathsStreaming />
+      </Suspense>
+    </div>
+  );
+}
 
 export default function LearningPaths() {
   const [, setLocation] = useLocation();
@@ -230,7 +253,7 @@ export default function LearningPaths() {
                   // Content Studio uploads (curriculum PDFs / files) for licensed product + class
                   try {
                     const curriculumResponse = await fetch(
-                      `${API_BASE_URL}/api/student/asli-prep-content?subject=${encodeURIComponent(subjectId)}`,
+                      `${API_BASE_URL}/api/student/vishwam-edu-content?subject=${encodeURIComponent(subjectId)}`,
                       { headers: authHeaders },
                     );
                     if (curriculumResponse.ok) {
@@ -244,7 +267,7 @@ export default function LearningPaths() {
                   // Super-admin learning path YouTube videos
                   try {
                     const lpResponse = await fetch(
-                      `${API_BASE_URL}/api/student/asli-prep-content?subject=${encodeURIComponent(subjectId)}&type=Video&channel=learning_path`,
+                      `${API_BASE_URL}/api/student/vishwam-edu-content?subject=${encodeURIComponent(subjectId)}&type=Video&channel=learning_path`,
                       { headers: authHeaders },
                     );
                     if (lpResponse.ok) {
@@ -510,9 +533,15 @@ export default function LearningPaths() {
     fetchQuizzes();
   }, []);
 
+  const desktopApp = isDesktopApp();
+
+  if (desktopApp) {
+    return <LearningPathsDesktop />;
+  }
+
   return (
-    <div className="viswam-student-app">
-      <Navigation />
+    <div className={cn("viswam-student-app", desktopApp && "pb-20")}>
+      {!desktopApp && <Navigation />}
       {isNavigatingToSubject && (
         <div
           className="fixed inset-0 z-[100] bg-sky-50/90 backdrop-blur-sm flex flex-col items-center justify-center"
@@ -524,7 +553,7 @@ export default function LearningPaths() {
           <p className="text-sm text-gray-600 font-medium">Opening subject...</p>
         </div>
       )}
-      <div className="viswam-student-main w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-20 sm:pt-24 relative">
+      <div className={cn("viswam-student-main w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 relative", desktopApp ? "pt-4" : "pt-20 sm:pt-24")}>
         <section className="eco-hero mb-8 p-6 sm:p-8 text-white">
           <p className="text-xs font-semibold uppercase tracking-widest text-amber-300/90">Learning roadmaps</p>
           <h1 className="mt-2 text-xl font-bold sm:text-3xl break-words">
@@ -693,7 +722,7 @@ export default function LearningPaths() {
 
       </div>
 
-      <StudentBottomNav />
+      {!desktopApp && <StudentBottomNav />}
     </div>
   );
 }

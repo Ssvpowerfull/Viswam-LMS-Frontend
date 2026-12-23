@@ -1,20 +1,28 @@
 import { useState, type ReactNode } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import PdfPreviewPanel from '@/components/shared/PdfPreviewPanel';
+import {
+  FullscreenDocumentDialog,
+  FullscreenVideoDialog,
+} from '@/components/shared/FullscreenMediaDialogs';
 import {
   adminPremiumAccentBtn,
   adminPremiumOutlineBtn,
 } from '@/components/admin/admin-ui';
 import { extractPlainSubjectName } from '@/lib/subject-names';
-import { normalizeContentFileUrl } from '@/lib/api-config';
+import { getContentDownloadProxyUrl, normalizeContentFileUrl } from '@/lib/api-config';
+import { downloadDocumentFile } from '@/lib/download-document-file';
+import { isDesktopApp } from '@/lib/is-desktop-app';
 import { cn } from '@/lib/utils';
 import {
   contentPlaybackUrl,
   getYouTubeEmbedUrl,
   isDocumentContent,
   isLearningPathVideoContent,
+  isOfficeDocumentUrl,
   isOttVideoContent,
+  isPdfPreviewableDocument,
+  isSpreadsheetPreviewableDocument,
   type LearningPathItem,
 } from '@/lib/learning-path-content';
 import type { SchoolPeriod, PeriodContentItem } from '@/lib/periods';
@@ -62,6 +70,7 @@ export function PeriodDetailPanel({
 }) {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewTitle, setPreviewTitle] = useState('');
+  const [previewKind, setPreviewKind] = useState<'pdf' | 'spreadsheet' | null>(null);
   const [videoEmbedUrl, setVideoEmbedUrl] = useState<string | null>(null);
   const [videoTitle, setVideoTitle] = useState('');
 
@@ -76,6 +85,7 @@ export function PeriodDetailPanel({
 
   const closePreviews = () => {
     setPreviewUrl(null);
+    setPreviewKind(null);
     setVideoEmbedUrl(null);
   };
 
@@ -85,6 +95,23 @@ export function PeriodDetailPanel({
     if (!url) return;
     setVideoEmbedUrl(null);
     setPreviewTitle(c.title || 'Textbook');
+    if (isSpreadsheetPreviewableDocument(item)) {
+      setPreviewKind('spreadsheet');
+      setPreviewUrl(url);
+      return;
+    }
+    if (isOfficeDocumentUrl(url) && !isPdfPreviewableDocument(item)) {
+      const downloadUrl = getContentDownloadProxyUrl(url, c.title || 'document');
+      if (!downloadUrl) return;
+      if (isDesktopApp()) {
+        void downloadDocumentFile(url, c.title || 'document');
+        return;
+      }
+      window.open(downloadUrl, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    if (!isPdfPreviewableDocument(item)) return;
+    setPreviewKind('pdf');
     setPreviewUrl(url);
   };
 
@@ -93,6 +120,7 @@ export function PeriodDetailPanel({
     const url = contentPlaybackUrl(item);
     if (!url) return;
     setPreviewUrl(null);
+    setPreviewKind(null);
     setVideoTitle(c.title || 'Video');
     setVideoEmbedUrl(getYouTubeEmbedUrl(url) || normalizeContentFileUrl(url));
   };
@@ -167,7 +195,7 @@ export function PeriodDetailPanel({
                 icon={BookOpen}
                 iconClass="text-emerald-600"
                 count={documents.length}
-                hint="Textbooks open below on this page."
+                hint="Textbooks open full screen."
               >
                 <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                   {documents.map((c) => (
@@ -184,17 +212,6 @@ export function PeriodDetailPanel({
                     />
                   ))}
                 </div>
-                {previewUrl ? (
-                  <div className="rounded-xl border border-slate-200 overflow-hidden bg-slate-50">
-                    <div className="px-4 py-2 border-b border-slate-200 bg-white flex items-center justify-between gap-2">
-                      <p className="text-sm font-medium text-slate-800 truncate">{previewTitle}</p>
-                      <Button type="button" variant="ghost" size="sm" onClick={() => setPreviewUrl(null)}>
-                        Close preview
-                      </Button>
-                    </div>
-                    <PdfPreviewPanel fileUrl={previewUrl} title={previewTitle} className="min-h-[480px]" />
-                  </div>
-                ) : null}
               </MaterialsSection>
             ) : null}
 
@@ -204,7 +221,7 @@ export function PeriodDetailPanel({
                 icon={Play}
                 iconClass="text-violet-600"
                 count={pathVideos.length + ottVideos.length}
-                hint="Learning path videos play below. Viswam OTT opens in the Viswam OTT player."
+                hint="Learning path videos open full screen. Viswam OTT opens in the Viswam OTT player."
               >
                 <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                   {pathVideos.map((c) => (
@@ -234,38 +251,28 @@ export function PeriodDetailPanel({
                     />
                   ))}
                 </div>
-                {videoEmbedUrl ? (
-                  <div className="rounded-xl border border-slate-200 overflow-hidden bg-slate-900">
-                    <div className="px-4 py-2 border-b border-slate-700 bg-slate-800 flex items-center justify-between gap-2">
-                      <p className="text-sm font-medium text-white truncate">{videoTitle}</p>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="text-slate-200 hover:text-white"
-                        onClick={() => setVideoEmbedUrl(null)}
-                      >
-                        Close
-                      </Button>
-                    </div>
-                    {videoEmbedUrl.includes('youtube.com/embed') ? (
-                      <iframe
-                        title={videoTitle}
-                        src={videoEmbedUrl}
-                        className="w-full aspect-video min-h-[360px]"
-                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                        allowFullScreen
-                      />
-                    ) : (
-                      <video src={videoEmbedUrl} controls className="w-full max-h-[480px]" />
-                    )}
-                  </div>
-                ) : null}
               </MaterialsSection>
             ) : null}
           </>
         )}
       </div>
+
+      <FullscreenDocumentDialog
+        open={!!previewUrl && !!previewKind}
+        title={previewTitle}
+        fileUrl={previewUrl}
+        kind={previewKind}
+        onClose={() => {
+          setPreviewUrl(null);
+          setPreviewKind(null);
+        }}
+      />
+      <FullscreenVideoDialog
+        open={!!videoEmbedUrl}
+        title={videoTitle}
+        playbackUrl={videoEmbedUrl}
+        onClose={() => setVideoEmbedUrl(null)}
+      />
     </div>
   );
 }

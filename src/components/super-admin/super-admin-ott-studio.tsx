@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -14,6 +14,13 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   Loader2,
   Plus,
   Trash2,
@@ -27,43 +34,93 @@ import {
   Grid3X3,
   LayoutList,
   Film,
+  Search,
   HardDrive,
   CheckCircle2,
+  CloudUpload,
+  Pencil,
 } from "lucide-react";
 import { formatFileSize } from "@/lib/format-bytes";
 import { MAX_OTT_VIDEO_UPLOAD_BYTES, MAX_OTT_VIDEO_UPLOAD_GB } from "@/lib/ott/upload-limits";
-import { API_BASE_URL } from "@/lib/api-config";
+import { API_BASE_URL, resolveLargeUploadApiBaseUrl } from "@/lib/api-config";
 import { resolveMediaUrl } from "@/lib/media-url";
 import { EduOTTVideoPlayerDialog } from "@/components/eduott/EduOTTVideoPlayerDialog";
-import type { EduOTTVideoCardItem } from "@/components/eduott/EduOTTVideoCard";
-import { fetchProducts, productLabel, type Product } from "@/lib/products";
-import { extractPlainSubjectName } from "@/lib/subject-names";
+import { OttStreamPlayerModal } from "@/components/ott/OttStreamPlayerModal";
+import { useOttCatalogPreview } from "@/hooks/useOttCatalogPreview";
+import { fetchProducts, productLabel, isLevelBasedProduct, productStructureSlotLabel, type Product } from "@/lib/products";
+import { isAbacusProductRef } from "@/lib/abacus-product";
+import { fetchAbacusCatalog, sanitizeAbacusCatalog, type AbacusCategory } from "@/lib/abacus-api";
+import { abacusVideoSlotLabel, groupAbacusVideos, resolveAbacusVideoSlot } from "@/lib/abacus-video-groups";
+import {
+  catalogItemMatchesSubjectFilter,
+  classFilterValuesMatch,
+  extractPlainSubjectName,
+  resolveCatalogSubjectName,
+  uniqueCatalogSubjectFilterLabels,
+} from "@/lib/subject-names";
 import { useToast } from "@/hooks/use-toast";
 import { OttMonthlyQuotaCard } from "@/components/ott/OttMonthlyQuotaCard";
-import type { SchoolOttQuota } from "@/lib/ott/quota-api";
+import { fetchSchoolOttAccessVideos, type SchoolOttQuota } from "@/lib/ott/quota-api";
 import ProductSubjectPicker, {
   type ProductSubjectSelection,
 } from "@/components/super-admin/ProductSubjectPicker";
 import { OttSchoolAccessEditor } from "@/components/super-admin/OttSchoolAccessEditor";
+import { OttDeliverySettings } from "@/components/super-admin/OttDeliverySettings";
 import {
   ensureRestrictionsShape,
   normalizeOttRestrictionsForSave,
   type OttRestrictionsPayload,
+  type VideoForAccess,
 } from "@/lib/ott-restrictions";
 import { isYoutubeContent } from "@/lib/learning-path-content";
+import {
+  sortByCatalogOrder,
+  sortVideosByChapter,
+  videoCatalogChapterLabel,
+  videoCatalogShowsChapterHeader,
+} from "@/lib/catalog-order";
+import {
+  interpretOttProvisionOnCreate,
+  interpretOttProvisionSync,
+  ottUploadBannerFromOutcome,
+  type OttProvisionPayload,
+} from "@/lib/ott-provision";
+import { OttPublishScheduleFields } from "@/components/super-admin/OttPublishScheduleFields";
+import {
+  buildPublishSchedulePayload,
+  DEFAULT_OTT_PUBLISH_FORM,
+  formatWeeklyScheduleSummary,
+  publishScheduleToForm,
+  publishStateBadgeClass,
+  publishStateLabel,
+  validatePublishScheduleForm,
+  type OttPublishSchedule,
+  type OttPublishScheduleForm,
+  type OttPublishState,
+} from "@/lib/ott-publish-schedule";
 
 type SchoolRow = { _id: string; name: string; adminEmail?: string; restrictions: OttRestrictionsPayload };
 type OttRow = {
   _id: string;
   title: string;
+  chapter?: string;
   fileUrl: string;
+  downloadUrl?: string;
+  streamVideoId?: string;
+  subtitleUrl?: string;
+  subtitleLanguage?: string;
   size?: number;
   fileSizeBytes?: number;
   maxStreamQuality?: string;
   productCode?: string;
   subject?: { name?: string };
   classNumber?: string;
+  catalogOrder?: number;
   createdAt?: string;
+  publishSchedule?: OttPublishSchedule;
+  publishState?: OttPublishState;
+  abacusCategory?: string;
+  abacusLevel?: string;
 };
 
 type OttRestrictions = OttRestrictionsPayload;
@@ -88,10 +145,23 @@ export default function SuperAdminOttStudio() {
   const [saving, setSaving] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [catalogClassFilter, setCatalogClassFilter] = useState("all");
+  const [abacusCatalog, setAbacusCatalog] = useState<AbacusCategory[]>([]);
+  const [abacusCategoryFilter, setAbacusCategoryFilter] = useState("all");
+  const [abacusLevelFilter, setAbacusLevelFilter] = useState("all");
   const [catalogProductFilter, setCatalogProductFilter] = useState("all");
   const [catalogSubjectFilter, setCatalogSubjectFilter] = useState("all");
+  const [catalogSearch, setCatalogSearch] = useState("");
   const [catalogView, setCatalogView] = useState<"grid" | "list">("grid");
   const [studioTab, setStudioTab] = useState<"upload" | "restrictions" | "catalog">("upload");
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [editingVideo, setEditingVideo] = useState<{
+    id: string;
+    title: string;
+    chapter: string;
+    schedule: OttPublishScheduleForm;
+  } | null>(null);
+  const [savingTitle, setSavingTitle] = useState(false);
+  const [replaceOrderContentId, setReplaceOrderContentId] = useState<string | null>(null);
 
   useEffect(() => {
     const applyOttTab = (raw: string | null) => {
@@ -121,16 +191,26 @@ export default function SuperAdminOttStudio() {
     subject: string;
     classNumber: string;
     sizeLabel: string;
+    scheduled: boolean;
+    banner: import("@/lib/ott-provision").OttUploadBanner;
   } | null>(null);
-  const [previewVideo, setPreviewVideo] = useState<EduOTTVideoCardItem | null>(null);
+  const {
+    previewVideo,
+    streamPlayer,
+    previewLoading,
+    openPreview,
+    closePreview,
+    setPreviewVideo,
+  } = useOttCatalogPreview();
   const [contentTarget, setContentTarget] = useState<Partial<ProductSubjectSelection>>({});
   const [form, setForm] = useState({
+    chapter: "",
     title: "",
     fileUrl: "",
     fileSizeBytes: 0,
     maxStreamQuality: "720p",
+    schedule: { ...DEFAULT_OTT_PUBLISH_FORM },
   });
-
   const headers = () => ({
     Authorization: `Bearer ${localStorage.getItem("authToken") || ""}`,
   });
@@ -170,7 +250,7 @@ export default function SuperAdminOttStudio() {
           return probed > 0 ? { ...row, size: probed } : row;
         }),
       );
-      setVideos(enriched);
+      setVideos(sortVideosByChapter(enriched));
     }
     if (sch.ok) {
       const j = await sch.json();
@@ -178,10 +258,93 @@ export default function SuperAdminOttStudio() {
     }
   };
 
+  const saveVideoTitle = async () => {
+    if (!editingVideo) return;
+    const nextTitle = editingVideo.title.trim();
+    if (!nextTitle) {
+      toast({
+        title: "Title required",
+        description: "Enter a video name before saving.",
+        variant: "destructive",
+      });
+      return;
+    }
+    const scheduleError = validatePublishScheduleForm(editingVideo.schedule);
+    if (scheduleError) {
+      toast({ title: "Invalid schedule", description: scheduleError, variant: "destructive" });
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/api/super-admin/curriculum/channel-content/${editingVideo.id}`,
+        {
+          method: "PUT",
+          headers: jsonHeaders(),
+          body: JSON.stringify({
+            title: nextTitle,
+            chapter: editingVideo.chapter.trim(),
+            publishSchedule: buildPublishSchedulePayload(editingVideo.schedule),
+          }),
+        },
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast({
+          title: "Could not update title",
+          description: json.message || "Try again in a moment.",
+          variant: "destructive",
+        });
+        return;
+      }
+      if (previewVideo?._id === editingVideo.id) {
+        setPreviewVideo((prev) => (prev ? { ...prev, title: nextTitle } : null));
+      }
+      setEditingVideo(null);
+      toast({ title: "Video updated" });
+      await loadVideosAndSchools();
+    } finally {
+      setSavingTitle(false);
+    }
+  };
+
+  const syncOttToCloud = async (video: OttRow) => {
+    setSyncingId(video._id);
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/api/super-admin/ott/content/${video._id}/provision`,
+        { method: "POST", headers: jsonHeaders(), body: "{}" },
+      );
+      const json = await res.json().catch(() => ({}));
+      const provision = json.provision as OttProvisionPayload | undefined;
+      if (!res.ok) {
+        toast({
+          title: "Could not publish video",
+          description: json.message || "Try again in a moment.",
+          variant: "destructive",
+        });
+        return;
+      }
+      const outcome = interpretOttProvisionSync(provision);
+      toast({
+        title: outcome.title,
+        description: outcome.description,
+        variant: outcome.ok ? "default" : "destructive",
+      });
+      await loadVideosAndSchools();
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
   const load = async () => {
     setLoading(true);
     const p = await fetchProducts();
     setProducts(p);
+    const catalogRows = await fetchAbacusCatalog()
+      .then((items) => sanitizeAbacusCatalog(items))
+      .catch(() => [] as AbacusCategory[]);
+    setAbacusCatalog(catalogRows);
     await loadVideosAndSchools();
     setLoading(false);
   };
@@ -192,6 +355,9 @@ export default function SuperAdminOttStudio() {
 
   const [schoolQuota, setSchoolQuota] = useState<SchoolOttQuota | null>(null);
   const [quotaResetting, setQuotaResetting] = useState(false);
+  const [accessVideos, setAccessVideos] = useState<VideoForAccess[]>([]);
+  const [accessVideosMessage, setAccessVideosMessage] = useState("");
+  const [accessVideosLoading, setAccessVideosLoading] = useState(false);
 
   const loadSchoolQuota = async (sid: string) => {
     const { fetchSuperAdminSchoolOttQuota } = await import("@/lib/ott/quota-api");
@@ -202,6 +368,8 @@ export default function SuperAdminOttStudio() {
     if (!schoolId) {
       setRestrictions(null);
       setSchoolQuota(null);
+      setAccessVideos([]);
+      setAccessVideosMessage("");
       return;
     }
     fetch(`${API_BASE_URL}/api/super-admin/ott/schools/${schoolId}/restrictions`, {
@@ -210,33 +378,149 @@ export default function SuperAdminOttStudio() {
       .then((r) => r.json())
       .then((j) => setRestrictions(ensureRestrictionsShape(j.data || null)));
     void loadSchoolQuota(schoolId);
+    setAccessVideosLoading(true);
+    void fetchSchoolOttAccessVideos(schoolId).then(({ videos: rows, message }) => {
+      setAccessVideos(rows);
+      setAccessVideosMessage(message || "");
+      setAccessVideosLoading(false);
+    });
   }, [schoolId]);
 
+  const viewingAbacusCatalog = useMemo(() => {
+    if (catalogProductFilter === "all") return false;
+    const product = products.find((p) => p.code === catalogProductFilter);
+    return isAbacusProductRef(product?.code, product?.name);
+  }, [catalogProductFilter, products]);
+
   const filteredVideos = useMemo(() => {
-    return videos.filter((v) => {
-      if (catalogClassFilter !== "all" && String(v.classNumber) !== catalogClassFilter) {
-        return false;
-      }
+    const term = catalogSearch.trim().toLowerCase();
+    const filtered = videos.filter((v) => {
       if (catalogProductFilter !== "all") {
         const code = String(v.productCode || "").trim();
         if (code !== catalogProductFilter) return false;
       }
-      if (catalogSubjectFilter !== "all") {
-        const name = extractPlainSubjectName(v.subject?.name || "").toLowerCase();
-        if (name !== catalogSubjectFilter.toLowerCase()) return false;
+      if (viewingAbacusCatalog) {
+        const slot = resolveAbacusVideoSlot(v, abacusCatalog);
+        if (
+          abacusCategoryFilter !== "all" &&
+          slot.category.toLowerCase() !== abacusCategoryFilter.toLowerCase()
+        ) {
+          return false;
+        }
+        if (
+          abacusLevelFilter !== "all" &&
+          slot.level.toLowerCase() !== abacusLevelFilter.toLowerCase()
+        ) {
+          return false;
+        }
+      } else if (
+        catalogClassFilter !== "all" &&
+        !classFilterValuesMatch(String(v.classNumber || ""), catalogClassFilter)
+      ) {
+        return false;
+      }
+      if (!viewingAbacusCatalog && catalogSubjectFilter !== "all") {
+        if (!catalogItemMatchesSubjectFilter(v, catalogSubjectFilter)) {
+          return false;
+        }
+      }
+      if (term) {
+        const haystack = [
+          v.title,
+          v.chapter,
+          v.subject?.name,
+          v.classNumber != null ? `class ${v.classNumber}` : "",
+          v.productCode,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!haystack.includes(term)) return false;
       }
       return true;
     });
-  }, [videos, catalogClassFilter, catalogProductFilter, catalogSubjectFilter]);
+    const ordered = viewingAbacusCatalog ? sortByCatalogOrder(filtered) : sortVideosByChapter(filtered);
+    if (!viewingAbacusCatalog) return ordered;
+    return groupAbacusVideos(ordered, abacusCatalog).flatMap((group) =>
+      group.levels.flatMap((level) => level.items),
+    );
+  }, [
+    videos,
+    catalogClassFilter,
+    catalogProductFilter,
+    catalogSubjectFilter,
+    catalogSearch,
+    viewingAbacusCatalog,
+    abacusCatalog,
+    abacusCategoryFilter,
+    abacusLevelFilter,
+  ]);
+
+  const catalogFilterProduct = useMemo(() => {
+    if (catalogProductFilter === "all") return null;
+    return products.find((p) => p.code === catalogProductFilter) ?? null;
+  }, [catalogProductFilter, products]);
+
+  const catalogLevelBased = isLevelBasedProduct(catalogFilterProduct);
+  const catalogSlotWord = catalogLevelBased ? "Level" : "Class";
+  const catalogSlotPlural = catalogLevelBased ? "levels" : "classes";
+  const catalogTagPlural = catalogLevelBased ? "categories" : "subjects";
+
+  const slotLabelForProduct = (productCode: string | undefined, classNumber: string | number | undefined) =>
+    productStructureSlotLabel(
+      products.find((p) => p.code === productCode),
+      classNumber,
+    );
 
   const catalogSubjectNames = useMemo(() => {
-    const names = new Set<string>();
+    const rawNames: string[] = [];
     videos.forEach((v) => {
-      const n = extractPlainSubjectName(v.subject?.name || "");
-      if (n) names.add(n);
+      if (
+        catalogClassFilter !== "all" &&
+        !classFilterValuesMatch(String(v.classNumber || ""), catalogClassFilter)
+      ) {
+        return;
+      }
+      const n = extractPlainSubjectName(resolveCatalogSubjectName(v));
+      if (n) rawNames.push(n);
     });
-    return [...names].sort();
-  }, [videos]);
+    return uniqueCatalogSubjectFilterLabels(rawNames);
+  }, [videos, catalogClassFilter]);
+
+  useEffect(() => {
+    setCatalogSubjectFilter("all");
+  }, [catalogClassFilter, catalogProductFilter]);
+
+  useEffect(() => {
+    setAbacusCategoryFilter("all");
+    setAbacusLevelFilter("all");
+  }, [catalogProductFilter]);
+
+  useEffect(() => {
+    setAbacusLevelFilter("all");
+  }, [abacusCategoryFilter]);
+
+  const abacusCategoryOptions = useMemo(() => {
+    if (!viewingAbacusCatalog) return [];
+    return groupAbacusVideos(
+      videos.filter((v) => String(v.productCode || "") === catalogProductFilter),
+      abacusCatalog,
+    ).map((group) => group.label);
+  }, [viewingAbacusCatalog, videos, catalogProductFilter, abacusCatalog]);
+
+  const abacusLevelOptions = useMemo(() => {
+    if (!viewingAbacusCatalog) return [];
+    const groups = groupAbacusVideos(
+      videos.filter((v) => String(v.productCode || "") === catalogProductFilter),
+      abacusCatalog,
+    );
+    const source =
+      abacusCategoryFilter === "all"
+        ? groups
+        : groups.filter((group) => group.label.toLowerCase() === abacusCategoryFilter.toLowerCase());
+    const labels = source.flatMap((group) => group.levels.map((level) => level.label));
+    return [...new Set(labels)];
+  }, [viewingAbacusCatalog, videos, catalogProductFilter, abacusCatalog, abacusCategoryFilter]);
 
   const catalogProductOptions = useMemo(() => {
     const codes = new Set<string>();
@@ -248,14 +532,6 @@ export default function SuperAdminOttStudio() {
       .sort()
       .map((code) => ({ code, label: productLabel(code, products) || code }));
   }, [videos, products]);
-
-  const ottRowToPlayer = (v: OttRow): EduOTTVideoCardItem => ({
-    _id: v._id,
-    id: v._id,
-    title: v.title,
-    fileUrl: v.fileUrl,
-    videoUrl: resolveMediaUrl(v.fileUrl),
-  });
 
   const previewMeta = (v: OttRow) => ({
     fileSizeBytes: Number(v.size ?? v.fileSizeBytes) || 0,
@@ -291,12 +567,14 @@ export default function SuperAdminOttStudio() {
     const fd = new FormData();
     fd.append("file", selected);
     fd.append("contentType", "Video");
-    const url = `${API_BASE_URL}/api/super-admin/content/upload-file?contentType=Video`;
+    const uploadBase = resolveLargeUploadApiBaseUrl();
+    const url = `${uploadBase}/api/super-admin/content/upload-file?contentType=Video`;
     const authHeaders = headers();
 
     const json = await new Promise<Record<string, unknown>>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", url);
+      xhr.timeout = 60 * 60 * 1000;
       Object.entries(authHeaders).forEach(([key, value]) => xhr.setRequestHeader(key, value));
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable) {
@@ -304,6 +582,15 @@ export default function SuperAdminOttStudio() {
         }
       };
       xhr.onload = () => {
+        if (xhr.status < 200 || xhr.status >= 300) {
+          try {
+            const errJson = JSON.parse(xhr.responseText || "{}") as { message?: string };
+            reject(new Error(errJson.message || `Upload failed (HTTP ${xhr.status})`));
+          } catch {
+            reject(new Error(`Upload failed (HTTP ${xhr.status})`));
+          }
+          return;
+        }
         try {
           resolve(JSON.parse(xhr.responseText || "{}"));
         } catch {
@@ -311,15 +598,16 @@ export default function SuperAdminOttStudio() {
         }
       };
       xhr.onerror = () => reject(new Error("Network error during upload"));
+      xhr.ontimeout = () => reject(new Error("Upload timed out — try again on a stable connection"));
       xhr.send(fd);
     }).catch((err: unknown) => {
       toast({
         title: "Upload failed",
         description:
           (err instanceof Error ? err.message : "Network error") +
-          (import.meta.env.MODE === "production"
-            ? " Large videos can time out through the web proxy — try the desktop app or upload from a machine on the same network as the API server."
-            : ""),
+          (uploadBase !== API_BASE_URL
+            ? ""
+            : " Large videos must upload directly to the API server (not through the web proxy)."),
         variant: "destructive",
       });
       return null;
@@ -375,26 +663,10 @@ export default function SuperAdminOttStudio() {
     let fileUrl = form.fileUrl.trim();
     let fileSizeBytes = form.fileSizeBytes;
 
-    if (!fileUrl && file) {
-      setSaving(true);
-      setUploading(true);
-      setUploadProgress(0);
-      const uploaded = await uploadVideoFile(file);
-      setUploading(false);
-      setUploadProgress(0);
-      if (!uploaded) {
-        setSaving(false);
-        return;
-      }
-      fileUrl = uploaded.fileUrl;
-      fileSizeBytes = uploaded.fileSizeBytes;
-      setForm((f) => ({ ...f, fileUrl, fileSizeBytes }));
-    }
-
     if (!fileUrl) {
       toast({
         title: "Upload required",
-        description: "Choose a video file first. Upload runs automatically when you add to the catalog.",
+        description: "Upload the video file first, then add it to the catalog.",
         variant: "destructive",
       });
       return;
@@ -407,6 +679,11 @@ export default function SuperAdminOttStudio() {
       });
       return;
     }
+    const scheduleError = validatePublishScheduleForm(form.schedule);
+    if (scheduleError) {
+      toast({ title: "Invalid schedule", description: scheduleError, variant: "destructive" });
+      return;
+    }
     setSaving(true);
     const res = await fetch(`${API_BASE_URL}/api/super-admin/curriculum/channel-content`, {
       method: "POST",
@@ -416,15 +693,21 @@ export default function SuperAdminOttStudio() {
         productCode: contentTarget.productCode,
         subjectId: contentTarget.subjectId,
         classNumber: contentTarget.classNumber,
+        abacusCategory: contentTarget.abacusCategory || "",
+        abacusLevel: contentTarget.abacusLevel || "",
+        chapter: form.chapter.trim(),
         title: form.title,
         fileUrl,
         size: fileSizeBytes,
         maxStreamQuality: form.maxStreamQuality,
+        replacesContentId: replaceOrderContentId || undefined,
+        publishSchedule: buildPublishSchedulePayload(form.schedule),
       }),
     });
     setSaving(false);
     const json = await res.json().catch(() => ({}));
     if (res.ok) {
+      setReplaceOrderContentId(null);
       const addedTitle = form.title.trim() || "Untitled";
       const productName =
         products.find((p) => p.code === contentTarget.productCode)?.name ||
@@ -434,20 +717,48 @@ export default function SuperAdminOttStudio() {
       const classLabel = contentTarget.classNumber || "";
       const sizeLabel = formatFileSize(fileSizeBytes);
 
+      const provision = json.provision as OttProvisionPayload | undefined;
+      const outcome = interpretOttProvisionOnCreate(provision, addedTitle);
+      const banner = ottUploadBannerFromOutcome(outcome, {
+        videoTitle: addedTitle,
+        productName,
+        subject: subjectLabel,
+        classNumber: classLabel,
+        sizeLabel,
+        scheduled: form.schedule.mode !== "immediate",
+      });
+
       setLastAddedMessage({
         title: addedTitle,
         productName,
         subject: subjectLabel,
         classNumber: classLabel,
         sizeLabel,
+        scheduled: form.schedule.mode !== "immediate",
+        banner,
       });
 
-      toast({
-        title: "Added to OTT catalog",
-        description: `${addedTitle} · Class ${classLabel} · ${subjectLabel}`,
-      });
+      if (outcome.kind === "pending") {
+        toast({
+          title: outcome.title,
+          description: outcome.description,
+          variant: "destructive",
+        });
+      }
 
-      setForm((f) => ({ ...f, title: "", fileUrl: "", fileSizeBytes: 0 }));
+      if (outcome.kind === "processing") {
+        window.setTimeout(() => void loadVideosAndSchools(), 8000);
+        window.setTimeout(() => void loadVideosAndSchools(), 20000);
+      }
+
+      setForm((f) => ({
+        ...f,
+        chapter: "",
+        title: "",
+        fileUrl: "",
+        fileSizeBytes: 0,
+        schedule: { ...DEFAULT_OTT_PUBLISH_FORM },
+      }));
       setFile(null);
       setContentTarget((prev) => ({
         ...prev,
@@ -506,7 +817,7 @@ export default function SuperAdminOttStudio() {
   const statusMeta = STATUSES.find((s) => s.value === restrictions?.status);
 
   return (
-    <div className="viswam-ott-admin-cinema viswam-ott-admin-cinema-light">
+    <div className="viswam-ott-admin-cinema">
       <section className="viswam-ott-admin-hero">
         <div className="viswam-ott-admin-hero-inner">
           <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-emerald-400/90 mb-2">
@@ -565,8 +876,8 @@ export default function SuperAdminOttStudio() {
         <div className="viswam-ott-admin-panel max-w-2xl mx-auto">
         <Card className="border-0 bg-transparent shadow-none">
           <CardHeader className="px-0 pt-0 pb-4">
-            <CardTitle className="viswam-ott-upload-title text-lg flex items-center justify-center gap-2 text-emerald-800">
-              <Play className="h-5 w-5 text-emerald-600" />
+            <CardTitle className="viswam-ott-upload-title text-lg flex items-center justify-center gap-2">
+              <Play className="h-5 w-5 text-[var(--brand-gold)]" />
               Upload OTT video
             </CardTitle>
             <p className="viswam-ott-upload-sub text-sm font-normal text-center">
@@ -583,11 +894,19 @@ export default function SuperAdminOttStudio() {
               />
 
               <div className="viswam-ott-mint-field space-y-1">
+                <Label>Chapter name</Label>
+                <Input
+                  value={form.chapter}
+                  onChange={(e) => setForm((f) => ({ ...f, chapter: e.target.value }))}
+                  placeholder="e.g. Chapter 1 — Introduction"
+                />
+              </div>
+              <div className="viswam-ott-mint-field space-y-1">
                 <Label>Video title</Label>
                 <Input
                   value={form.title}
                   onChange={(e) => setForm((f) => ({ ...f, title: e.target.value }))}
-                  placeholder="e.g. Chapter 1 — Introduction"
+                  placeholder="e.g. Parts of speech"
                 />
               </div>
               <div className="viswam-ott-mint-field space-y-2">
@@ -607,12 +926,6 @@ export default function SuperAdminOttStudio() {
                   <p className="text-xs text-slate-600 flex items-center gap-1">
                     <HardDrive className="h-3.5 w-3.5" />
                     Selected: {file.name} · {formatFileSize(file.size)}
-                    {!form.fileUrl ? (
-                      <span className="text-amber-700">
-                        {" "}
-                        · uploads when you add to catalog (or use Upload to server)
-                      </span>
-                    ) : null}
                   </p>
                 ) : null}
                 <Button
@@ -628,7 +941,7 @@ export default function SuperAdminOttStudio() {
                   ) : (
                     <Upload className="h-4 w-4 mr-2" />
                   )}
-                  {uploading ? `Uploading ${uploadProgress}%` : "Upload to server"}
+                  {uploading ? `Uploading ${uploadProgress}%` : "Upload video"}
                 </Button>
                 {uploading ? (
                   <div className="space-y-1">
@@ -668,19 +981,63 @@ export default function SuperAdminOttStudio() {
                   </SelectContent>
                 </Select>
               </div>
+              <OttPublishScheduleFields
+                value={form.schedule}
+                onChange={(schedule) => setForm((f) => ({ ...f, schedule }))}
+                disabled={saving || uploading}
+              />
               {lastAddedMessage ? (
                 <div
-                  className="viswam-ott-added-banner rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-4 flex gap-3"
+                  className={
+                    lastAddedMessage.banner.tone === "pending"
+                      ? "viswam-ott-added-banner rounded-xl border border-amber-300 bg-amber-50 px-4 py-4 flex gap-3"
+                      : lastAddedMessage.banner.tone === "processing"
+                        ? "viswam-ott-added-banner rounded-xl border border-sky-300 bg-sky-50 px-4 py-4 flex gap-3"
+                        : "viswam-ott-added-banner rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-4 flex gap-3"
+                  }
                   role="status"
                 >
-                  <CheckCircle2 className="h-6 w-6 shrink-0 text-emerald-600 mt-0.5" />
+                  <CheckCircle2
+                    className={
+                      lastAddedMessage.banner.tone === "pending"
+                        ? "h-6 w-6 shrink-0 text-amber-600 mt-0.5"
+                        : lastAddedMessage.banner.tone === "processing"
+                          ? "h-6 w-6 shrink-0 text-sky-600 mt-0.5"
+                          : "h-6 w-6 shrink-0 text-emerald-600 mt-0.5"
+                    }
+                  />
                   <div className="min-w-0 flex-1 space-y-1">
-                    <p className="font-semibold text-emerald-900">Video added to OTT catalog</p>
-                    <p className="text-sm text-emerald-800">
-                      <strong>{lastAddedMessage.title}</strong> is live for students in{" "}
-                      <strong>Class {lastAddedMessage.classNumber}</strong>.
+                    <p
+                      className={
+                        lastAddedMessage.banner.tone === "pending"
+                          ? "font-semibold text-amber-900"
+                          : lastAddedMessage.banner.tone === "processing"
+                            ? "font-semibold text-sky-900"
+                            : "font-semibold text-emerald-900"
+                      }
+                    >
+                      {lastAddedMessage.banner.headline}
                     </p>
-                    <p className="text-xs text-emerald-700/90 flex flex-wrap gap-1 items-center">
+                    <p
+                      className={
+                        lastAddedMessage.banner.tone === "pending"
+                          ? "text-sm text-amber-800"
+                          : lastAddedMessage.banner.tone === "processing"
+                            ? "text-sm text-sky-800"
+                            : "text-sm text-emerald-800"
+                      }
+                    >
+                      {lastAddedMessage.banner.body}
+                    </p>
+                    <p
+                      className={
+                        lastAddedMessage.banner.tone === "pending"
+                          ? "text-xs text-amber-700/90 flex flex-wrap gap-1 items-center"
+                          : lastAddedMessage.banner.tone === "processing"
+                            ? "text-xs text-sky-700/90 flex flex-wrap gap-1 items-center"
+                            : "text-xs text-emerald-700/90 flex flex-wrap gap-1 items-center"
+                      }
+                    >
                       <span>{lastAddedMessage.productName}</span>
                       <span>·</span>
                       <span>{lastAddedMessage.subject}</span>
@@ -696,10 +1053,16 @@ export default function SuperAdminOttStudio() {
                         type="button"
                         size="sm"
                         variant="outline"
-                        className="border-emerald-400 text-emerald-800 hover:bg-emerald-100"
+                        className={
+                          lastAddedMessage.banner.tone === "pending"
+                            ? "border-amber-400 text-amber-800 hover:bg-amber-100"
+                            : lastAddedMessage.banner.tone === "processing"
+                              ? "border-sky-400 text-sky-800 hover:bg-sky-100"
+                              : "border-emerald-400 text-emerald-800 hover:bg-emerald-100"
+                        }
                         onClick={() => setStudioTab("catalog")}
                       >
-                        View in catalog
+                        {lastAddedMessage.banner.showSyncHint ? "Open catalog" : "View in catalog"}
                       </Button>
                       <Button
                         type="button"
@@ -827,10 +1190,59 @@ export default function SuperAdminOttStudio() {
                     }
                   />
                 </div>
+                <div className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2">
+                  <div>
+                    <span className="text-sm text-slate-700">Screen protection</span>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Mobile only. ON: blocks screenshots/recording on phone. Does not affect EXE.
+                    </p>
+                  </div>
+                  <Switch
+                    checked={restrictions.features?.screenProtection !== false}
+                    onCheckedChange={(c) =>
+                      setRestrictions((r) =>
+                        r
+                          ? {
+                              ...r,
+                              features: { ...r.features, screenProtection: c },
+                              screenProtectionEnabled: c,
+                            }
+                          : r,
+                      )
+                    }
+                  />
+                </div>
+                <div className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2">
+                  <div>
+                    <span className="text-sm text-slate-700">Allow casting</span>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Lets students and teachers cast authorized videos. Independent of screen protection.
+                    </p>
+                  </div>
+                  <Switch
+                    checked={restrictions.features?.allowCasting === true}
+                    onCheckedChange={(c) =>
+                      setRestrictions((r) =>
+                        r
+                          ? {
+                              ...r,
+                              features: { ...r.features, allowCasting: c },
+                              allowCastingEnabled: c,
+                            }
+                          : r,
+                      )
+                    }
+                  />
+                </div>
                 <p className="text-xs text-slate-500">
-                  OTT is mobile download-only on the website (no streaming). Quota resets each calendar
-                  month. Downloads cannot be removed by students once saved.
+                  Hide/unhide lists only videos licensed for this school (assigned product + class).
+                  OTT is in-app download only. Quota resets each calendar month.
                 </p>
+                {accessVideosLoading ? (
+                  <p className="text-xs text-slate-500">Loading licensed OTT videos…</p>
+                ) : accessVideosMessage && accessVideos.length === 0 ? (
+                  <p className="text-xs text-amber-700">{accessVideosMessage}</p>
+                ) : null}
                 <div className="space-y-1">
                   <Label>Per-user monthly download quota (GB)</Label>
                   <Input
@@ -859,9 +1271,11 @@ export default function SuperAdminOttStudio() {
                     month.
                   </p>
                 </div>
+                <OttDeliverySettings restrictions={restrictions} onChange={setRestrictions} />
+
                 <OttSchoolAccessEditor
                   restrictions={restrictions}
-                  videos={videos}
+                  videos={accessVideos}
                   onChange={setRestrictions}
                 />
 
@@ -889,14 +1303,26 @@ export default function SuperAdminOttStudio() {
             OTT catalog ({filteredVideos.length}
             {filteredVideos.length !== videos.length ? ` of ${videos.length}` : ""})
           </CardTitle>
+          <p className="text-center text-xs text-[var(--ott-cinema-muted)]">
+            Videos appear in catalog sequence order (#1, #2, …) — same as mobile OTT browse.
+          </p>
           {catalogTotalBytes > 0 ? (
-            <p className="text-sm font-semibold text-[var(--brand-navy)] flex items-center gap-2">
-              <HardDrive className="h-4 w-4 text-[var(--brand-emerald)]" />
+            <p className="text-sm font-semibold text-[var(--ott-cinema-text)] flex items-center gap-2">
+              <HardDrive className="h-4 w-4 text-[var(--brand-gold)]" />
               Total storage: {formatFileSize(catalogTotalBytes)}
             </p>
           ) : null}
           {videos.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-full sm:w-[240px]">
+                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <Input
+                  value={catalogSearch}
+                  onChange={(e) => setCatalogSearch(e.target.value)}
+                  placeholder="Search title, subject, class…"
+                  className="h-9 pl-9"
+                />
+              </div>
               <Filter className="h-4 w-4 text-slate-400" />
               <div className="flex rounded-lg border border-slate-200 overflow-hidden h-9">
                 <Button
@@ -926,19 +1352,37 @@ export default function SuperAdminOttStudio() {
                   <LayoutList className="h-4 w-4" />
                 </Button>
               </div>
+              {viewingAbacusCatalog ? (
+                <Select value={abacusCategoryFilter} onValueChange={setAbacusCategoryFilter}>
+                  <SelectTrigger className="w-[160px] h-9">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All categories</SelectItem>
+                    {abacusCategoryOptions.map((name) => (
+                      <SelectItem key={name} value={name}>
+                        {name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
               <Select value={catalogClassFilter} onValueChange={setCatalogClassFilter}>
                 <SelectTrigger className="w-[130px] h-9">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="all">All classes</SelectItem>
+                  <SelectItem value="all">All {catalogSlotPlural}</SelectItem>
                   {videoClassNumbers.map((c) => (
                     <SelectItem key={c} value={c}>
-                      Class {c}
+                      {catalogProductFilter !== "all"
+                        ? `${catalogSlotWord} ${c}`
+                        : `Class ${c}`}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
+              )}
               <Select value={catalogProductFilter} onValueChange={setCatalogProductFilter}>
                 <SelectTrigger className="w-[160px] h-9">
                   <SelectValue placeholder="Product" />
@@ -952,12 +1396,27 @@ export default function SuperAdminOttStudio() {
                   ))}
                 </SelectContent>
               </Select>
+              {viewingAbacusCatalog ? (
+                <Select value={abacusLevelFilter} onValueChange={setAbacusLevelFilter}>
+                  <SelectTrigger className="w-[140px] h-9">
+                    <SelectValue placeholder="Level" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All levels</SelectItem>
+                    {abacusLevelOptions.map((name) => (
+                      <SelectItem key={name} value={name}>
+                        {name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
               <Select value={catalogSubjectFilter} onValueChange={setCatalogSubjectFilter}>
                 <SelectTrigger className="w-[140px] h-9">
                   <SelectValue placeholder="Subject" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="all">All subjects</SelectItem>
+                  <SelectItem value="all">All {catalogTagPlural}</SelectItem>
                   {catalogSubjectNames.map((n) => (
                     <SelectItem key={n} value={n}>
                       {n}
@@ -965,6 +1424,7 @@ export default function SuperAdminOttStudio() {
                   ))}
                 </SelectContent>
               </Select>
+              )}
             </div>
           )}
         </CardHeader>
@@ -977,26 +1437,105 @@ export default function SuperAdminOttStudio() {
             <p className="text-sm text-slate-500 text-center py-6">No videos match these filters.</p>
           ) : catalogView === "grid" ? (
             <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-              {filteredVideos.map((v) => (
+              {filteredVideos.map((v, index) => {
+                const section = viewingAbacusCatalog
+                  ? resolveAbacusVideoSlot(v, abacusCatalog)
+                  : null;
+                const previous =
+                  index > 0 && viewingAbacusCatalog
+                    ? resolveAbacusVideoSlot(filteredVideos[index - 1], abacusCatalog)
+                    : null;
+                const showCategory = Boolean(section && (!previous || previous.category !== section.category));
+                const showLevel = Boolean(
+                  section &&
+                    (!previous || previous.category !== section.category || previous.level !== section.level),
+                );
+                const showChapter =
+                  !viewingAbacusCatalog && videoCatalogShowsChapterHeader(filteredVideos, index);
+                return (
+                <Fragment key={v._id}>
+                  {showChapter ? (
+                    <h3 className="col-span-full pt-2 text-sm font-bold uppercase tracking-wide text-[var(--brand-navy)]">
+                      {videoCatalogChapterLabel(v.chapter)}
+                    </h3>
+                  ) : null}
+                  {showCategory && section ? (
+                    <h3 className="col-span-full pt-2 text-sm font-bold uppercase tracking-wide text-[var(--brand-navy)]">
+                      {section.category}
+                    </h3>
+                  ) : null}
+                  {showLevel && section ? (
+                    <h4 className="col-span-full text-sm font-semibold text-emerald-800">{section.level}</h4>
+                  ) : null}
                 <OttCatalogCard
-                  key={v._id}
                   row={v}
-                  onWatch={() => setPreviewVideo(ottRowToPlayer(v))}
+                  products={products}
+                  placeLabel={
+                    isAbacusProductRef(v.productCode)
+                      ? abacusVideoSlotLabel(v, abacusCatalog)
+                      : undefined
+                  }
+                  order={
+                    typeof v.catalogOrder === "number" && v.catalogOrder > 0
+                      ? v.catalogOrder
+                      : index + 1
+                  }
+                  onWatch={() => void openPreview(v)}
+                  onEdit={() =>
+                    setEditingVideo({
+                      id: v._id,
+                      title: v.title,
+                      chapter: v.chapter || "",
+                      schedule: publishScheduleToForm(v.publishSchedule),
+                    })
+                  }
                   onDelete={async () => {
                     if (!confirm(`Remove "${v.title}" from OTT catalog?`)) return;
                     await fetch(
                       `${API_BASE_URL}/api/super-admin/curriculum/channel-content/${v._id}`,
                       { method: "DELETE", headers: jsonHeaders() },
                     );
-                    if (previewVideo?._id === v._id) setPreviewVideo(null);
+                    setReplaceOrderContentId(v._id);
+                    if (previewVideo?._id === v._id) closePreview();
                     loadVideosAndSchools();
                   }}
                 />
-              ))}
+                </Fragment>
+                );
+              })}
             </div>
           ) : (
             <ul className="space-y-3">
-              {filteredVideos.map((v) => (
+              {filteredVideos.map((v, index) => {
+                const section = viewingAbacusCatalog
+                  ? resolveAbacusVideoSlot(v, abacusCatalog)
+                  : null;
+                const previous =
+                  index > 0 && viewingAbacusCatalog
+                    ? resolveAbacusVideoSlot(filteredVideos[index - 1], abacusCatalog)
+                    : null;
+                const showCategory = Boolean(section && (!previous || previous.category !== section.category));
+                const showLevel = Boolean(
+                  section &&
+                    (!previous || previous.category !== section.category || previous.level !== section.level),
+                );
+                const showChapter =
+                  !viewingAbacusCatalog && videoCatalogShowsChapterHeader(filteredVideos, index);
+                return (
+                <Fragment key={v._id}>
+                  {showChapter ? (
+                    <li className="pt-2 text-sm font-bold uppercase tracking-wide text-[var(--brand-navy)] list-none">
+                      {videoCatalogChapterLabel(v.chapter)}
+                    </li>
+                  ) : null}
+                  {showCategory && section ? (
+                    <li className="pt-2 text-sm font-bold uppercase tracking-wide text-[var(--brand-navy)] list-none">
+                      {section.category}
+                    </li>
+                  ) : null}
+                  {showLevel && section ? (
+                    <li className="text-sm font-semibold text-emerald-800 list-none">{section.level}</li>
+                  ) : null}
                 <li
                   key={v._id}
                   className={cn(
@@ -1008,7 +1547,7 @@ export default function SuperAdminOttStudio() {
                     <button
                       type="button"
                       className="relative sm:w-56 shrink-0 aspect-video bg-slate-900 flex items-center justify-center group"
-                      onClick={() => setPreviewVideo(ottRowToPlayer(v))}
+                      onClick={() => void openPreview(v)}
                     >
                       <Film className="h-10 w-10 text-slate-600" />
                       <span className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -1019,13 +1558,77 @@ export default function SuperAdminOttStudio() {
                     </button>
                     <div className="flex-1 p-4 space-y-2">
                       <div className="flex flex-wrap items-start justify-between gap-2">
-                        <p className="font-semibold text-[var(--brand-navy)]">{v.title}</p>
-                        <div className="flex gap-1 shrink-0">
+                        <div className="min-w-0">
+                          {v.chapter?.trim() ? (
+                            <p className="text-xs font-bold uppercase tracking-wide text-amber-700 line-clamp-1">
+                              {v.chapter.trim()}
+                            </p>
+                          ) : null}
+                          <p className="font-semibold text-[var(--brand-navy)]">{v.title}</p>
+                        </div>
+                        {(v as { superAdminUsername?: string }).superAdminUsername ? (
+                          <p className="text-xs text-emerald-700 w-full">
+                            Uploaded by {(v as { superAdminUsername?: string }).superAdminUsername}
+                          </p>
+                        ) : null}
+                        <div className="flex gap-1 shrink-0 flex-wrap justify-end">
+                          {v.publishState ? (
+                            <Badge
+                              variant="outline"
+                              className={publishStateBadgeClass(v.publishState.status)}
+                            >
+                              {publishStateLabel(v.publishState)}
+                            </Badge>
+                          ) : null}
+                          {v.downloadUrl ? (
+                            <Badge variant="outline" className="text-sky-800 border-sky-300">
+                              Download ✓
+                            </Badge>
+                          ) : null}
+                          {v.streamVideoId ? (
+                            <Badge variant="outline" className="text-emerald-700 border-emerald-300">
+                              Stream ✓
+                            </Badge>
+                          ) : null}
+                          {!v.downloadUrl || !v.streamVideoId ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-8 border-sky-300 text-sky-800"
+                              disabled={syncingId === v._id}
+                              onClick={() => void syncOttToCloud(v)}
+                            >
+                              {syncingId === v._id ? (
+                                <Loader2 className="h-4 w-4 mr-1 animate-spin" />
+                              ) : (
+                                <CloudUpload className="h-4 w-4 mr-1" />
+                              )}
+                              Sync
+                            </Button>
+                          ) : null}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-8"
+                            onClick={() =>
+                              setEditingVideo({
+                                id: v._id,
+                                title: v.title,
+                                chapter: v.chapter || "",
+                                schedule: publishScheduleToForm(v.publishSchedule),
+                              })
+                            }
+                          >
+                            <Pencil className="h-4 w-4 mr-1" />
+                            Edit
+                          </Button>
                           <Button
                             type="button"
                             size="sm"
                             className="bg-[var(--brand-emerald)] hover:bg-[var(--brand-emerald-hover)] h-8"
-                            onClick={() => setPreviewVideo(ottRowToPlayer(v))}
+                            onClick={() => void openPreview(v)}
                           >
                             <Eye className="h-4 w-4 mr-1" />
                             Watch
@@ -1041,6 +1644,7 @@ export default function SuperAdminOttStudio() {
                                 `${API_BASE_URL}/api/super-admin/curriculum/channel-content/${v._id}`,
                                 { method: "DELETE", headers: jsonHeaders() },
                               );
+                              setReplaceOrderContentId(v._id);
                               loadVideosAndSchools();
                             }}
                           >
@@ -1050,14 +1654,23 @@ export default function SuperAdminOttStudio() {
                       </div>
                       <div className="flex flex-wrap gap-2">
                         <Badge className="bg-[var(--brand-navy)] text-white">
-                          Class {v.classNumber || "—"}
+                          {isAbacusProductRef(v.productCode)
+                            ? abacusVideoSlotLabel(v, abacusCatalog)
+                            : slotLabelForProduct(v.productCode, v.classNumber)}
                         </Badge>
+                        {v.publishSchedule && v.publishSchedule.mode !== "immediate" ? (
+                          <Badge variant="outline" className="text-xs max-w-full truncate">
+                            {formatWeeklyScheduleSummary(v.publishSchedule)}
+                          </Badge>
+                        ) : null}
+                        {isAbacusProductRef(v.productCode) ? null : (
                         <Badge
                           variant="outline"
                           className="border-[var(--brand-emerald)] text-[var(--brand-emerald)]"
                         >
                           {extractPlainSubjectName(v.subject?.name || "—")}
                         </Badge>
+                        )}
                         <Badge variant="secondary">{v.maxStreamQuality || "720p"}</Badge>
                         <Badge
                           className={cn(
@@ -1074,7 +1687,9 @@ export default function SuperAdminOttStudio() {
                     </div>
                   </div>
                 </li>
-              ))}
+                </Fragment>
+                );
+              })}
             </ul>
           )}
         </CardContent>
@@ -1082,10 +1697,19 @@ export default function SuperAdminOttStudio() {
       )}
       </div>
 
+      <Dialog open={previewLoading} onOpenChange={() => {}}>
+        <DialogContent className="sm:max-w-xs">
+          <div className="flex flex-col items-center gap-3 py-4">
+            <Loader2 className="h-8 w-8 animate-spin text-[var(--brand-emerald)]" />
+            <p className="text-sm text-muted-foreground">Preparing video preview…</p>
+          </div>
+        </DialogContent>
+      </Dialog>
+
       <EduOTTVideoPlayerDialog
         video={previewVideo}
         open={!!previewVideo}
-        onOpenChange={(open) => !open && setPreviewVideo(null)}
+        onOpenChange={(open) => !open && closePreview()}
         meta={
           previewVideo
             ? previewMeta(
@@ -1098,24 +1722,110 @@ export default function SuperAdminOttStudio() {
             : undefined
         }
       />
+
+      <OttStreamPlayerModal
+        open={Boolean(streamPlayer)}
+        title={streamPlayer?.title || "Video"}
+        playbackUrl={streamPlayer?.playbackUrl || null}
+        onClose={closePreview}
+      />
+
+      <Dialog
+        open={!!editingVideo}
+        onOpenChange={(open) => {
+          if (!open && !savingTitle) setEditingVideo(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md viswam-sa-light">
+          <DialogHeader>
+            <DialogTitle>Edit video</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4 py-2">
+            <div className="space-y-2">
+              <Label htmlFor="ott-video-chapter">Chapter name</Label>
+              <Input
+                id="ott-video-chapter"
+                value={editingVideo?.chapter ?? ""}
+                onChange={(e) =>
+                  setEditingVideo((prev) => (prev ? { ...prev, chapter: e.target.value } : null))
+                }
+                placeholder="e.g. Chapter 1 — Introduction"
+                disabled={savingTitle}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="ott-video-title">Video title</Label>
+            <Input
+              id="ott-video-title"
+              value={editingVideo?.title ?? ""}
+              onChange={(e) =>
+                setEditingVideo((prev) => (prev ? { ...prev, title: e.target.value } : null))
+              }
+              placeholder="Enter video title"
+              disabled={savingTitle}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void saveVideoTitle();
+              }}
+            />
+            </div>
+            {editingVideo ? (
+              <OttPublishScheduleFields
+                value={editingVideo.schedule}
+                onChange={(schedule) =>
+                  setEditingVideo((prev) => (prev ? { ...prev, schedule } : null))
+                }
+                disabled={savingTitle}
+                compact
+              />
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={savingTitle}
+              onClick={() => setEditingVideo(null)}
+            >
+              Cancel
+            </Button>
+            <Button type="button" disabled={savingTitle} onClick={() => void saveVideoTitle()}>
+              {savingTitle ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
 
 function OttCatalogCard({
   row,
+  order,
+  products,
+  placeLabel,
   onWatch,
+  onEdit,
   onDelete,
 }: {
   row: OttRow;
+  order: number;
+  products: Product[];
+  placeLabel?: string;
   onWatch: () => void;
+  onEdit: () => void;
   onDelete: () => void;
 }) {
   const bytes = Number(row.size ?? row.fileSizeBytes) || 0;
   const sizeLabel = formatFileSize(bytes);
   const hasSize = bytes > 0;
+  const slotLabel =
+    placeLabel ||
+    productStructureSlotLabel(
+      products.find((p) => p.code === row.productCode),
+      row.classNumber,
+    );
   return (
-    <article className="group overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-sm transition-all hover:-translate-y-0.5 hover:border-[var(--brand-emerald)]/40 hover:shadow-xl">
+    <article className="group overflow-hidden rounded-2xl border border-[var(--ott-cinema-border)] bg-[var(--ott-cinema-surface)] shadow-sm transition-all hover:-translate-y-0.5 hover:border-[var(--brand-gold)]/40 hover:shadow-xl">
       <button
         type="button"
         className="relative w-full aspect-video bg-gradient-to-br from-[var(--brand-navy)] via-slate-800 to-teal-900 flex items-center justify-center"
@@ -1128,10 +1838,16 @@ function OttCatalogCard({
           </span>
         </span>
         <div className="absolute top-2 left-2 flex flex-wrap gap-1">
-          <Badge className="bg-black/75 text-white border-0 shadow">Class {row.classNumber || "—"}</Badge>
+          <Badge className="bg-black/75 text-white border-0 shadow">#{order}</Badge>
+          <Badge className="bg-black/75 text-white border-0 shadow">{slotLabel}</Badge>
           <Badge className="bg-[var(--brand-gold)]/95 text-[var(--brand-navy)] border-0 shadow">
             {row.maxStreamQuality || "720p"}
           </Badge>
+          {row.publishState ? (
+            <Badge className={cn("border-0 shadow", publishStateBadgeClass(row.publishState.status))}>
+              {publishStateLabel(row.publishState)}
+            </Badge>
+          ) : null}
         </div>
         <div
           className={cn(
@@ -1146,39 +1862,48 @@ function OttCatalogCard({
         </div>
       </button>
       <div className="space-y-3 p-4">
-        <h3 className="font-bold leading-snug text-[var(--brand-navy)] line-clamp-2 min-h-[2.75rem]">
+        {row.chapter?.trim() ? (
+          <p className="text-xs font-bold uppercase tracking-wide text-[var(--brand-gold)] line-clamp-1">
+            {row.chapter.trim()}
+          </p>
+        ) : null}
+        <h3 className="font-bold leading-snug text-[var(--ott-cinema-text)] line-clamp-2 min-h-[2.75rem]">
           {row.title}
         </h3>
         <div
           className={cn(
             "flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5",
             hasSize
-              ? "border-[var(--brand-navy)]/15 bg-[var(--brand-navy)]/5"
-              : "border-amber-200 bg-amber-50",
+              ? "border-[var(--ott-cinema-border)] bg-black/20"
+              : "border-amber-500/30 bg-amber-500/10",
           )}
         >
-          <span className="flex items-center gap-2 text-sm font-medium text-slate-600">
-            <HardDrive className="h-4 w-4 text-[var(--brand-emerald)]" />
+          <span className="flex items-center gap-2 text-sm font-medium text-[var(--ott-cinema-muted)]">
+            <HardDrive className="h-4 w-4 text-[var(--brand-gold)]" />
             File size
           </span>
           <span
             className={cn(
               "text-base font-bold tabular-nums",
-              hasSize ? "text-[var(--brand-navy)]" : "text-amber-700",
+              hasSize ? "text-[var(--ott-cinema-text)]" : "text-amber-300",
             )}
           >
             {sizeLabel}
           </span>
         </div>
         <div className="flex flex-wrap gap-1.5">
+          {placeLabel ? null : (
           <Badge variant="outline" className="border-emerald-200 text-[var(--brand-emerald)]">
             {extractPlainSubjectName(row.subject?.name || "Product")}
           </Badge>
+          )}
           <Badge variant="secondary">{row.maxStreamQuality || "720p"}</Badge>
         </div>
         <p className="text-[11px] text-slate-500 flex items-center gap-1">
           <Lock className="h-3 w-3" />
-          Stream only — students cannot download
+          {row.publishSchedule && row.publishSchedule.mode !== "immediate"
+            ? formatWeeklyScheduleSummary(row.publishSchedule)
+            : "Stream only — students cannot download"}
         </p>
         <div className="flex gap-2 pt-1">
           <Button
@@ -1193,11 +1918,19 @@ function OttCatalogCard({
             type="button"
             variant="outline"
             size="icon"
-            className="border-red-200 hover:bg-red-50"
+            onClick={onEdit}
+            title="Edit video name"
+          >
+            <Pencil className="h-4 w-4" />
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            size="icon"
             onClick={onDelete}
             title="Remove from catalog"
           >
-            <Trash2 className="h-4 w-4 text-red-600" />
+            <Trash2 className="h-4 w-4" />
           </Button>
         </div>
       </div>

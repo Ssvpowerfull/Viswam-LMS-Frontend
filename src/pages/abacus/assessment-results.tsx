@@ -3,18 +3,13 @@ import { Link } from 'wouter';
 import { AbacusModuleLayout } from '@/components/abacus/AbacusModuleLayout';
 import { Button } from '@/components/ui/button';
 import { usePageTitle } from '@/hooks/use-page-title';
-import { ABACUS_ROUTES } from '@/lib/abacus-routes';
+import { formatAbacusResultMeta } from '@/lib/abacus-practice-labels';
+import { formatAbacusQuestion } from '@/lib/abacus-practice-utils';
+import type { AbacusQuestionItem } from '@/lib/abacus-api';
+import { ABACUS_ROUTES, abacusPortalHomePath } from '@/lib/abacus-routes';
 import { installAbacusBrowserApi } from '@/lib/abacus-browser-api';
 
-type Problem = { type?: string; numbers: number[]; ops?: string[] };
-
-function renderQuestionHtml(p: Problem) {
-  if (p.type === 'mul') return `${p.numbers[0]} × ${p.numbers[1]}`;
-  if (p.type === 'divi') return `${p.numbers[0]} ÷ ${p.numbers[1]}`;
-  let html = `${p.numbers[0]}`;
-  p.ops?.forEach((op, j) => { html += `\n${op} ${p.numbers[j + 1]}`; });
-  return html;
-}
+type Problem = AbacusQuestionItem;
 
 function clearResultStorage() {
   ['problems', 'answers', 'userAnswers', 'score', 'resultSaved', 'testStarted', 'questionSetId'].forEach((k) =>
@@ -31,7 +26,10 @@ export default function AbacusAssessmentResultsPage() {
   const userAnswers = useMemo(() => JSON.parse(localStorage.getItem('userAnswers') || '[]') as number[], []);
   const score = localStorage.getItem('score') || '0';
   const category = localStorage.getItem('category') || 'N/A';
-  const levelName = localStorage.getItem('levelName') || 'N/A';
+  const levelName =
+    String(localStorage.getItem('levelName') || '').trim() ||
+    String(localStorage.getItem('level') || '').trim() ||
+    'N/A';
   const timeTaken = Number(localStorage.getItem('timeTaken')) || 0;
 
   useEffect(() => {
@@ -65,7 +63,7 @@ export default function AbacusAssessmentResultsPage() {
       <div className="text-center">
         <p className="text-sm font-semibold uppercase text-red-600">Assessment Test</p>
         <h1 className="text-2xl font-bold text-[#0b1f3a]">Total Marks: {score} / {answers.length}</h1>
-        <p className="text-slate-600">Category: {category} · Level: {levelName}</p>
+        <p className="text-slate-600">{formatAbacusResultMeta(category, levelName)}</p>
         <p className="text-slate-600">Time taken: {minutes}m {seconds}s</p>
         {saved ? <p className="mt-1 text-xs text-green-700">Result saved</p> : null}
       </div>
@@ -77,7 +75,7 @@ export default function AbacusAssessmentResultsPage() {
           return (
             <div key={i} className="rounded-xl border bg-white p-4 text-left shadow-sm">
               <p className="text-xs font-bold text-slate-500">Question {i + 1}</p>
-              <pre className="mt-2 whitespace-pre-wrap text-sm">{renderQuestionHtml(p)}</pre>
+              <pre className="mt-2 whitespace-pre-wrap text-sm">{formatAbacusQuestion(p)}</pre>
               <p className="mt-2 text-sm">Your: {userAnswers[i] ?? '—'} · Ans: {answers[i]}</p>
               <p className={ok ? 'text-green-700' : 'text-red-600'}>{ok ? '✔' : '✘'}</p>
             </div>
@@ -90,7 +88,7 @@ export default function AbacusAssessmentResultsPage() {
           <Link href={ABACUS_ROUTES.assessment} onClick={clearResultStorage}>Take another assessment</Link>
         </Button>
         <Button variant="outline" asChild>
-          <Link href={ABACUS_ROUTES.home} onClick={clearResultStorage}>Home</Link>
+          <Link href={abacusPortalHomePath()} onClick={clearResultStorage}>Home</Link>
         </Button>
       </div>
     </AbacusModuleLayout>

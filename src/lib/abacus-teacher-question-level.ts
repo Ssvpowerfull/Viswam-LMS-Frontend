@@ -1,18 +1,5 @@
-import { formatAbacusCeilingLabel } from '@/lib/abacus-access';
-
-function normalizeTeacherInput(input: string): string {
-  return input
-    .toLowerCase()
-    .replace(/plus/g, '+')
-    .replace(/minus/g, '-')
-    .replace(/times/g, '*')
-    .replace(/dividedby/g, '/')
-    .replace(/divided\s*by/g, '/')
-    .replace(/div/g, '/')
-    .replace(/[x×]/g, '*')
-    .replace(/[÷]/g, '/')
-    .replace(/\s+/g, '');
-}
+import { formatAbacusCeilingLabel, getGlobalRank, DEFAULT_ABACUS_LEVEL_FLOW } from '@/lib/abacus-access';
+import { normalizeTeacherInput } from '@/lib/abacus-teacher-tool-normalize';
 
 const OPERATIONS = {
   DIRECT_ADD: 'direct_add',
@@ -163,8 +150,22 @@ const COMPLEMENT_TOPICS: OpTopic[] = [
 ];
 
 export type TeacherQuestionLevelResult =
-  | { ok: true }
+  | { ok: true; stepsAllowed: true }
+  | { ok: true; stepsAllowed: false; warning: string }
   | { ok: false; message: string };
+
+export type ValidateTeacherQuestionOptions = {
+  /**
+   * Teacher Tutorial / classroom demo: allow step-by-step for all + − × ÷
+   * the engine can animate (ignore assigned-level op ceiling).
+   */
+  demoMode?: boolean;
+};
+
+/** Matches backend `DEFAULT_ABACUS_LEVEL_FLOW` (via abacus-access). */
+function levelRank(category: string, levelName: string): number {
+  return getGlobalRank(category, levelName);
+}
 
 function levelTopics(category: string, levelName: string): OpTopic[] {
   if (category === 'Star Juniors') {
@@ -212,11 +213,16 @@ function levelTopics(category: string, levelName: string): OpTopic[] {
     if (levelName === 'S6')
       return [OPERATIONS.MASTERING, OPERATIONS.MULTIPLY, OPERATIONS.DIVIDE, OPERATIONS.DECIMAL];
     if (levelName === 'S7')
-      return [OPERATIONS.MULTIPLY, OPERATIONS.DECIMAL, OPERATIONS.MASTERING, OPERATIONS.DECIMALMUL];
+      return [
+        OPERATIONS.MULTIPLY,
+        OPERATIONS.DECIMAL,
+        OPERATIONS.MASTERING,
+        OPERATIONS.DECIMALMUL,
+        OPERATIONS.DIVIDE,
+      ];
     if (levelName === 'S8')
       return [
         OPERATIONS.DECIMALMUL,
-        OPERATIONS.DECIMALDIVI,
         OPERATIONS.MULTIPLY,
         OPERATIONS.DIVIDE,
         OPERATIONS.BODMAS,
@@ -233,6 +239,24 @@ function levelTopics(category: string, levelName: string): OpTopic[] {
   }
 
   return [OPERATIONS.DIRECT_ADD];
+}
+
+/** Union topics from every level at or below the assigned ceiling (teacher tool). */
+function cumulativeLevelTopics(category: string, levelName: string): OpTopic[] {
+  const targetRank = levelRank(category, levelName);
+  if (!targetRank) return levelTopics(category, levelName);
+
+  const seen = new Set<OpTopic>();
+  const topics: OpTopic[] = [];
+  for (const row of DEFAULT_ABACUS_LEVEL_FLOW) {
+    if (row.rank > targetRank) continue;
+    for (const topic of levelTopics(row.category, row.level)) {
+      if (seen.has(topic)) continue;
+      seen.add(topic);
+      topics.push(topic);
+    }
+  }
+  return topics.length ? topics : levelTopics(category, levelName);
 }
 
 function topicOperation(topic: OpTopic): '+' | '-' {
@@ -298,7 +322,9 @@ function digitTopicsForLevel(topics: OpTopic[]): OpTopic[] {
   if (topics.includes(OPERATIONS.RANDOM)) return COMPLEMENT_TOPICS;
   if (topics.includes(OPERATIONS.MASTERING) && topics.length === 1) return COMPLEMENT_TOPICS;
   if (topics.includes(OPERATIONS.MASTERING)) {
-    return [...new Set([...topics.filter((t) => COMPLEMENT_TOPICS.includes(t)), ...COMPLEMENT_TOPICS])];
+    return Array.from(
+      new Set([...topics.filter((t) => COMPLEMENT_TOPICS.includes(t)), ...COMPLEMENT_TOPICS]),
+    );
   }
   return topics.filter((t) => COMPLEMENT_TOPICS.includes(t));
 }
@@ -326,9 +352,15 @@ function applyDigitStep(states: number[], rodIndex: number, digit: number, op: '
 
   if (result > 9) {
     states[rodIndex] = result - 10;
-    const left = rodIndex - 1;
+    let left = rodIndex - 1;
     if (left < 0) return false;
-    states[left] = (states[left] ?? 0) + 1;
+    while (left >= 0) {
+      states[left] = (states[left] ?? 0) + 1;
+      if (states[left] <= 9) return true;
+      states[left] = 0;
+      left--;
+    }
+    return false;
   } else if (result < 0) {
     let left = rodIndex - 1;
     while (left >= 0 && (states[left] ?? 0) === 0) {
@@ -361,6 +393,10 @@ function formatAllowedTopics(topics: OpTopic[]): string {
   return labels.join(', ');
 }
 
+function stepsUnavailableWarning(_category: string, _level: string, detail: string): string {
+  return detail;
+}
+
 function levelMismatchMessage(category: string, level: string, topics: OpTopic[], detail: string): string {
   const ceiling = formatAbacusCeilingLabel(category, level);
   const allowed = formatAllowedTopics(topics);
@@ -377,7 +413,61 @@ function parseQuestion(text: string) {
   while (tokens.length >= 2) {
     operations.push({ op: tokens.shift()!, num: tokens.shift()! });
   }
+  if (tokens.length) return null;
   return { start, operations, normalized };
+}
+
+function evalLeftToRight(parsed: NonNullable<ReturnType<typeof parseQuestion>>): number | null {
+  let value = parseInt(parsed.start, 10);
+  if (Number.isNaN(value)) return null;
+  for (const opObj of parsed.operations) {
+    const n = parseInt(opObj.num, 10);
+    if (Number.isNaN(n)) return null;
+    if (opObj.op === '+') value += n;
+    else if (opObj.op === '-') value -= n;
+    else if (opObj.op === '*') value *= n;
+    else if (opObj.op === '/') {
+      if (n === 0) return null;
+      value = Math.floor(value / n);
+    } else return null;
+  }
+  return value;
+}
+
+/** Simple BODMAS for whole-number bracket checks (×÷ before +−). */
+function evalBodmas(raw: string): number | null {
+  const text = normalizeTeacherInput(raw);
+  if (!text || !/^[\d+\-*/()]+$/.test(text)) return null;
+  try {
+    // Safe: text is digit/op/paren only after normalize.
+    // eslint-disable-next-line no-new-func
+    const value = Function(`"use strict"; return (${text});`)();
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function flattenBracketsForSteps(raw: string): NonNullable<ReturnType<typeof parseQuestion>> | null {
+  const normalized = normalizeTeacherInput(raw);
+  if (!normalized || !/[()]/.test(normalized)) return null;
+  if (!/^[\d+\-*/()]+$/.test(normalized)) return null;
+
+  let expr = normalized;
+  let guard = 0;
+  while (expr.includes('(') && guard++ < 20) {
+    const next = expr.replace(/\(([^()]+)\)/g, '$1');
+    if (next === expr) return null;
+    expr = next;
+  }
+  if (/[()]/.test(expr)) return null;
+
+  const parsed = parseQuestion(expr);
+  if (!parsed) return null;
+  const ltr = evalLeftToRight(parsed);
+  const bodmas = evalBodmas(raw);
+  if (ltr == null || bodmas == null || Number(bodmas) !== ltr) return null;
+  return parsed;
 }
 
 function allowedExpressionOps(topics: OpTopic[]): Set<string> {
@@ -412,16 +502,26 @@ function allowedExpressionOps(topics: OpTopic[]): Set<string> {
   return ops;
 }
 
+const DECIMAL_TOPICS: readonly OpTopic[] = [
+  OPERATIONS.DECIMAL,
+  OPERATIONS.DECIMALMUL,
+  OPERATIONS.DECIMALDIVI,
+  OPERATIONS.RANDOM,
+];
+
+const ADVANCED_SYMBOL_TOPICS: readonly OpTopic[] = [
+  OPERATIONS.BODMAS,
+  OPERATIONS.SQRT,
+  OPERATIONS.PERCENT,
+  OPERATIONS.RANDOM,
+];
+
 function allowsDecimals(topics: OpTopic[]): boolean {
-  return topics.some((t) =>
-    [OPERATIONS.DECIMAL, OPERATIONS.DECIMALMUL, OPERATIONS.DECIMALDIVI, OPERATIONS.RANDOM].includes(t),
-  );
+  return topics.some((t) => DECIMAL_TOPICS.includes(t));
 }
 
 function allowsAdvancedSymbols(topics: OpTopic[]): boolean {
-  return topics.some((t) =>
-    [OPERATIONS.BODMAS, OPERATIONS.SQRT, OPERATIONS.PERCENT, OPERATIONS.RANDOM].includes(t),
-  );
+  return topics.some((t) => ADVANCED_SYMBOL_TOPICS.includes(t));
 }
 
 const ROD_COUNT = 13;
@@ -430,36 +530,111 @@ export function validateTeacherQuestionForLevel(
   raw: string,
   category: string,
   level: string,
+  options?: ValidateTeacherQuestionOptions,
 ): TeacherQuestionLevelResult {
   const trimmed = raw.trim();
   if (!trimmed) {
     return { ok: false, message: 'Enter a question first' };
   }
 
-  if (!category || !level) {
+  // Classroom demo unlocks full op ceiling; still requires a real ceiling otherwise.
+  const effectiveCategory = options?.demoMode ? 'Seniors' : category;
+  const effectiveLevel = options?.demoMode ? 'S10' : level;
+
+  if (!effectiveCategory || !effectiveLevel) {
     return { ok: false, message: 'Your category and level are not set. Contact your administrator.' };
   }
 
-  const topics = levelTopics(category, level);
+  const topics = cumulativeLevelTopics(effectiveCategory, effectiveLevel);
   const digitTopics = digitTopicsForLevel(topics);
   const allowedOps = allowedExpressionOps(topics);
+  const relaxedDigitSteps =
+    topics.includes(OPERATIONS.MASTERING) || topics.includes(OPERATIONS.RANDOM);
 
-  const parsed = parseQuestion(trimmed);
+  const normalized = normalizeTeacherInput(trimmed);
+
+  if (/[√%]/.test(normalized) && !allowsAdvancedSymbols(topics)) {
+    return {
+      ok: true,
+      stepsAllowed: false,
+      warning: stepsUnavailableWarning(
+        effectiveCategory,
+        effectiveLevel,
+        'Square roots and percentages are above your assigned level.',
+      ),
+    };
+  }
+
+  // Brackets: allow step-by-step when they flatten to a valid LTR bead chain.
+  let parsedFromBrackets = false;
+  if (/[()]/.test(normalized)) {
+    const flat = flattenBracketsForSteps(trimmed);
+    if (!flat) {
+      return {
+        ok: true,
+        stepsAllowed: false,
+        warning: stepsUnavailableWarning(
+          effectiveCategory,
+          effectiveLevel,
+          allowsAdvancedSymbols(topics)
+            ? 'Bracket expressions show the answer only.'
+            : 'BODMAS / brackets are above your assigned level.',
+        ),
+      };
+    }
+    parsedFromBrackets = true;
+  }
+
+  if (normalized.includes('.')) {
+    // Mirror mobile: allow decimal +/− bead demos; other decimal forms stay answer-only.
+    if (!/^(\d+\.?\d*|\.\d+)([+\-](\d+\.?\d*|\.\d+))*$/.test(normalized) || /[*\/()]/.test(normalized)) {
+      return {
+        ok: true,
+        stepsAllowed: false,
+        warning: stepsUnavailableWarning(
+          effectiveCategory,
+          effectiveLevel,
+          allowsDecimals(topics)
+            ? 'Decimal expressions show the answer only.'
+            : 'Decimal numbers are above your assigned level.',
+        ),
+      };
+    }
+    if (!allowedOps.has('+') && !allowedOps.has('-')) {
+      return {
+        ok: true,
+        stepsAllowed: false,
+        warning: stepsUnavailableWarning(
+          effectiveCategory,
+          effectiveLevel,
+          'Decimal numbers are above your assigned level.',
+        ),
+      };
+    }
+    return { ok: true, stepsAllowed: true };
+  }
+
+  const parsed = parsedFromBrackets
+    ? flattenBracketsForSteps(trimmed)
+    : parseQuestion(trimmed);
   if (!parsed) {
     return { ok: false, message: 'Invalid question — use whole numbers with + − × ÷' };
   }
 
-  if (/[√%]/.test(parsed.normalized) && !allowsAdvancedSymbols(topics)) {
+  // Step engine is left-to-right; calculator uses BODMAS — mixed precedence = answer only.
+  // Bracket demos already pinned evaluation order, so mixed ops are allowed there.
+  const ops = parsed.operations.map((o) => o.op);
+  const hasAddSub = ops.some((o) => o === '+' || o === '-');
+  const hasMulDiv = ops.some((o) => o === '*' || o === '/');
+  if (!parsedFromBrackets && hasAddSub && hasMulDiv) {
     return {
-      ok: false,
-      message: levelMismatchMessage(category, level, topics, 'Square roots and percentages are not part of this level.'),
-    };
-  }
-
-  if (parsed.normalized.includes('.') && !allowsDecimals(topics)) {
-    return {
-      ok: false,
-      message: levelMismatchMessage(category, level, topics, 'Decimal numbers are not part of this level.'),
+      ok: true,
+      stepsAllowed: false,
+      warning: stepsUnavailableWarning(
+        effectiveCategory,
+        effectiveLevel,
+        'Mixed +/− with ×/÷ shows the answer only (order of operations).',
+      ),
     };
   }
 
@@ -474,12 +649,12 @@ export function validateTeacherQuestionForLevel(
               ? 'subtraction'
               : 'addition';
       return {
-        ok: false,
-        message: levelMismatchMessage(
-          category,
-          level,
-          topics,
-          `${opLabel.charAt(0).toUpperCase() + opLabel.slice(1)} is not part of this level.`,
+        ok: true,
+        stepsAllowed: false,
+        warning: stepsUnavailableWarning(
+          effectiveCategory,
+          effectiveLevel,
+          `${opLabel.charAt(0).toUpperCase() + opLabel.slice(1)} is above your assigned level.`,
         ),
       };
     }
@@ -496,7 +671,9 @@ export function validateTeacherQuestionForLevel(
     (parsed.operations[0].op !== '*' && parsed.operations[0].op !== '/');
   if (needsInitialLoad) loadNumberOnStates(parsed.start, states, ROD_COUNT);
 
-  const isSj1 = category === 'Star Juniors' && level === 'SJ1';
+  const isSj1 = effectiveCategory === 'Star Juniors' && effectiveLevel === 'SJ1';
+  let stepsBlocked = false;
+  let blockDetail = '';
 
   for (const opObj of parsed.operations) {
     if (opObj.op === '*' || opObj.op === '/') {
@@ -516,35 +693,22 @@ export function validateTeacherQuestionForLevel(
 
     if (isSj1) {
       if (opObj.op !== '+') {
-        return {
-          ok: false,
-          message: levelMismatchMessage(category, level, topics, 'Only addition is allowed at this level.'),
-        };
+        stepsBlocked = true;
+        blockDetail = 'Only addition is allowed at SJ1.';
+        break;
       }
       const value = parseInt(operand, 10);
       if (value < 1 || value > 9) {
-        return {
-          ok: false,
-          message: levelMismatchMessage(
-            category,
-            level,
-            topics,
-            'At SJ1, add one digit at a time (1–9).',
-          ),
-        };
+        stepsBlocked = true;
+        blockDetail = 'At SJ1, add one digit at a time (1–9).';
+        break;
       }
       const rodIndex = ROD_COUNT - 1;
       const current = states[rodIndex] ?? 0;
-      if (!digitStepAllowed(current, value, '+', digitTopics, false)) {
-        return {
-          ok: false,
-          message: levelMismatchMessage(
-            category,
-            level,
-            topics,
-            `The step ${current} + ${value} does not match direct addition rules for your level.`,
-          ),
-        };
+      if (!relaxedDigitSteps && !digitStepAllowed(current, value, '+', digitTopics, false)) {
+        stepsBlocked = true;
+        blockDetail = `The step ${current} + ${value} does not match direct addition rules for your level.`;
+        break;
       }
       if (!applyDigitStep(states, rodIndex, value, '+')) {
         return { ok: false, message: 'This sum goes beyond the soroban columns.' };
@@ -563,30 +727,36 @@ export function validateTeacherQuestionForLevel(
       const current = states[rodIndex] ?? 0;
       const op = opObj.op as '+' | '-';
 
-      if (!digitStepAllowed(current, digit, op, digitTopics, rodIndex < ROD_COUNT - 1)) {
-        return {
-          ok: false,
-          message: levelMismatchMessage(
-            category,
-            level,
-            topics,
-            `The step ${current} ${op} ${digit} does not match your level rules.`,
-          ),
-        };
+      if (
+        !relaxedDigitSteps &&
+        !digitStepAllowed(current, digit, op, digitTopics, rodIndex < ROD_COUNT - 1)
+      ) {
+        stepsBlocked = true;
+        blockDetail = `The step ${current} ${op} ${digit} is beyond step-by-step rules for your level.`;
+        break;
       }
       if (!applyDigitStep(states, rodIndex, digit, op)) {
         return { ok: false, message: 'This sum goes beyond the soroban columns.' };
       }
     }
 
+    if (stepsBlocked) break;
+
     runningValue = opObj.op === '+' ? runningValue + parseInt(operand, 10) : runningValue - parseInt(operand, 10);
     if (runningValue < 0 && !topics.some((t) => t === OPERATIONS.MASTERING || t === OPERATIONS.RANDOM)) {
-      return {
-        ok: false,
-        message: levelMismatchMessage(category, level, topics, 'This sum goes below zero.'),
-      };
+      stepsBlocked = true;
+      blockDetail = 'This sum goes below zero for your level.';
+      break;
     }
   }
 
-  return { ok: true };
+  if (stepsBlocked) {
+    return {
+      ok: true,
+      stepsAllowed: false,
+      warning: stepsUnavailableWarning(effectiveCategory, effectiveLevel, blockDetail),
+    };
+  }
+
+  return { ok: true, stepsAllowed: true };
 }

@@ -25,16 +25,35 @@ export type OttStudentDownloadQuota = {
   label?: string;
 };
 
+export type OttDeliveryMode = "download" | "stream" | "hybrid";
+
 export type OttRestrictionsPayload = {
   plan: string;
   status: string;
+  mode?: OttDeliveryMode;
+  monthlyQuotaGB?: number;
+  streamingEnabled?: boolean;
+  downloadsEnabled?: boolean;
+  /** null = unlimited streaming views per video */
+  maxVideoViews?: number | null;
+  suspended?: boolean;
   limits?: Record<string, number> & {
     schoolMonthlyDownloadGB?: number;
     defaultStudentMonthlyDownloadGB?: number;
     quotaResetDayOfMonth?: number;
   };
   delivery?: { webStreaming?: boolean; mobileDownloads?: boolean };
-  features?: { downloads?: boolean; hdStreaming?: boolean; analytics?: boolean };
+  features?: {
+    downloads?: boolean;
+    hdStreaming?: boolean;
+    analytics?: boolean;
+    /** Block screenshots and recording in mobile OTT */
+    screenProtection?: boolean;
+    /** Independent school casting permission */
+    allowCasting?: boolean;
+  };
+  screenProtectionEnabled?: boolean;
+  allowCastingEnabled?: boolean;
   streaming?: { maxQuality?: string };
   contentAccess?: OttContentAccess;
   rules?: OttRestrictionRule[];
@@ -59,12 +78,23 @@ export function emptyContentAccess(): OttContentAccess {
 
 export function ensureRestrictionsShape(raw: OttRestrictionsPayload | null): OttRestrictionsPayload | null {
   if (!raw) return null;
+  const mode = raw.mode || "download";
   return {
     ...raw,
+    mode,
+    streamingEnabled:
+      raw.streamingEnabled !== undefined
+        ? raw.streamingEnabled !== false
+        : mode === "stream" || mode === "hybrid",
+    downloadsEnabled:
+      raw.downloadsEnabled !== undefined
+        ? raw.downloadsEnabled !== false
+        : mode === "download" || mode === "hybrid",
+    maxVideoViews: raw.maxVideoViews === undefined ? 2 : raw.maxVideoViews,
     delivery: {
       ...raw.delivery,
-      webStreaming: false,
-      mobileDownloads: raw.delivery?.mobileDownloads !== false,
+      webStreaming: mode === "stream" || mode === "hybrid",
+      mobileDownloads: mode === "download" || mode === "hybrid",
     },
     studentDownloadQuotas: Array.isArray(raw.studentDownloadQuotas) ? raw.studentDownloadQuotas : [],
     contentAccess: {
@@ -78,19 +108,29 @@ export function ensureRestrictionsShape(raw: OttRestrictionsPayload | null): Ott
   };
 }
 
-/** Persist school-only download policy (no per-student caps, no web streaming). */
+/** Persist school OTT policy (mode, quotas, hide rules). */
 export function normalizeOttRestrictionsForSave(
   raw: OttRestrictionsPayload,
 ): OttRestrictionsPayload {
   const base = ensureRestrictionsShape(raw) || raw;
+  const mode = base.mode || "download";
+  const gb = base.limits?.schoolMonthlyDownloadGB ?? base.monthlyQuotaGB ?? 10;
   return {
     ...base,
-    limits: { ...base.limits, defaultStudentMonthlyDownloadGB: 0 },
+    mode,
+    monthlyQuotaGB: gb,
+    limits: {
+      ...base.limits,
+      schoolMonthlyDownloadGB: gb,
+      defaultStudentMonthlyDownloadGB: 0,
+    },
     studentDownloadQuotas: [],
+    streamingEnabled: mode === "stream" || mode === "hybrid",
+    downloadsEnabled: mode === "download" || mode === "hybrid",
     delivery: {
       ...base.delivery,
-      webStreaming: false,
-      mobileDownloads: base.delivery?.mobileDownloads !== false,
+      webStreaming: mode === "stream" || mode === "hybrid",
+      mobileDownloads: mode === "download" || mode === "hybrid",
     },
   };
 }
@@ -125,17 +165,17 @@ export function isClassHidden(
 }
 
 export function normalizeClassKey(c: string): string {
-  const s = String(c || "")
-    .trim()
-    .replace(/^class\s+/i, "");
-  return /^\d+$/.test(s) ? String(parseInt(s, 10)) : s.toLowerCase();
+  if (c == null) return "";
+  const s = String(c).trim().replace(/^class\s+/i, "");
+  if (/^\d+$/.test(s)) return String(parseInt(s, 10));
+  return s;
 }
 
 export function toggleInList(list: string[], id: string, on: boolean): string[] {
   const set = new Set(list.map(String));
   if (on) set.add(String(id));
   else set.delete(String(id));
-  return [...set];
+  return Array.from(set);
 }
 
 export type VideoForAccess = {
@@ -152,7 +192,7 @@ export function groupVideosByClass(videos: VideoForAccess[]): { classKey: string
     if (!map.has(key)) map.set(key, []);
     map.get(key)!.push(v);
   }
-  return [...map.entries()]
+  return Array.from(map.entries())
     .sort(([a], [b]) => {
       const na = Number(a);
       const nb = Number(b);

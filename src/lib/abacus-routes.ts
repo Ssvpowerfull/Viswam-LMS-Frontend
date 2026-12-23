@@ -12,6 +12,7 @@ export const ABACUS_ROUTES = {
   resultsHistory: '/abacus/results',
   changePassword: '/abacus/change-password',
   about: '/abacus/about',
+  profile: '/abacus/profile',
 } as const;
 
 export type AbacusModulePage =
@@ -23,8 +24,19 @@ export type AbacusModulePage =
   | 'assessment'
   | 'teacher'
   | 'results'
-  | 'password';
+  | 'password'
+  | 'profile';
 
 export function abacusDashboardRoute(role?: string) {
   return role === 'teacher' ? ABACUS_ROUTES.teacherDashboard : ABACUS_ROUTES.studentDashboard;
+}
+
+/** Default landing when opening the Abacus portal (bottom-bar button, post-login, etc.). */
+export function abacusPortalEntryPath(_role?: string) {
+  return ABACUS_ROUTES.practice;
+}
+
+/** Abacus home hub — all roles land on digital practice. */
+export function abacusPortalHomePath(_role?: string | null) {
+  return ABACUS_ROUTES.practice;
 }

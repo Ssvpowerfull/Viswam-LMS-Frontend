@@ -21,12 +21,15 @@ import { BookOpen, ChevronRight, Loader2 } from 'lucide-react';
 import { useLocation } from 'wouter';
 import { API_BASE_URL } from '@/lib/api-config';
 import { AdminPageShell } from '@/components/admin/admin-ui';
-import { resolveIsAsliPrepExclusive } from '@/lib/school-program';
+import { resolveIsVishwamEduExclusive } from '@/lib/school-program';
 import {
   extractPlainSubjectName,
   getLearningPathClassLabel,
   isSoftDeletedSubjectName,
+  contentMatchesClassFilter,
+  subjectNameMatchesFilter,
 } from '@/lib/subject-names';
+import { fetchAdminProductWorkspace, productLabel } from '@/lib/products';
 
 function isActiveCatalogSubject(subject: {
   name?: string;
@@ -64,13 +67,25 @@ function subjectMatchesClassFilter(
   row: {
     name?: string;
     classNumber?: string;
-    asliPrepContent?: Array<{ classNumber?: string }>;
+    vishwamEduContent?: Array<{ classNumber?: string }>;
   },
   classFilter: string
 ): boolean {
   if (classFilter === 'all') return true;
   const label = getLearningPathClassLabel(row);
-  return label === classFilter;
+  if (label && label === classFilter) return true;
+  return (row.vishwamEduContent || []).some((item) =>
+    contentMatchesClassFilter(item, classFilter),
+  );
+}
+
+function resolveRowProductCode(row: {
+  productCode?: string;
+  vishwamEduContent?: Array<{ productCode?: string }>;
+}): string {
+  if (row.productCode) return String(row.productCode);
+  const fromContent = row.vishwamEduContent?.find((c) => c?.productCode)?.productCode;
+  return fromContent ? String(fromContent) : '';
 }
 
 function getContentSubjectId(content: any): string | null {
@@ -91,13 +106,15 @@ function normalizeSubjectNameForMerge(name: string): string {
 function groupKeyForSubjectRow(row: {
   name?: string;
   classNumber?: string;
-  asliPrepContent?: any[];
+  productCode?: string;
+  vishwamEduContent?: any[];
 }): string {
   const classLabel =
     getLearningPathClassLabel(row) ||
     String(row.classNumber || '').trim() ||
     'none';
-  return `${classLabel}::${normalizeSubjectNameForMerge(row.name || '')}`;
+  const product = resolveRowProductCode(row) || 'general';
+  return `${product}::${classLabel}::${normalizeSubjectNameForMerge(row.name || '')}`;
 }
 
 function consolidateDuplicateSubjectCards(rows: any[]): any[] {
@@ -107,7 +124,7 @@ function consolidateDuplicateSubjectCards(rows: any[]): any[] {
     if (!isActiveCatalogSubject(row)) continue;
     const key = groupKeyForSubjectRow(row);
     const rowId = String(row._id || row.id);
-    const incoming = [...(row.asliPrepContent || [])].filter((c) =>
+    const incoming = [...(row.vishwamEduContent || [])].filter((c) =>
       isActiveCatalogContent(c)
     );
 
@@ -115,7 +132,7 @@ function consolidateDuplicateSubjectCards(rows: any[]): any[] {
       byKey.set(key, {
         ...row,
         mergedSubjectIds: [rowId],
-        asliPrepContent: incoming,
+        vishwamEduContent: incoming,
       });
       continue;
     }
@@ -130,13 +147,13 @@ function consolidateDuplicateSubjectCards(rows: any[]): any[] {
     agg.mergedSubjectIds = Array.from(idSet);
 
     const seen = new Set(
-      (agg.asliPrepContent || []).map((c: any) => String(c._id))
+      (agg.vishwamEduContent || []).map((c: any) => String(c._id))
     );
     for (const c of incoming) {
       const cid = String(c._id);
       if (!seen.has(cid)) {
         seen.add(cid);
-        agg.asliPrepContent.push(c);
+        agg.vishwamEduContent.push(c);
       }
     }
 
@@ -155,7 +172,7 @@ function consolidateDuplicateSubjectCards(rows: any[]): any[] {
   }
 
   const result = Array.from(byKey.values()).map((agg) => {
-    const contents = (agg.asliPrepContent || []).slice().sort((a: any, b: any) => {
+    const contents = (agg.vishwamEduContent || []).slice().sort((a: any, b: any) => {
       const ta = a?.createdAt ? new Date(a.createdAt).getTime() : 0;
       const tb = b?.createdAt ? new Date(b.createdAt).getTime() : 0;
       return tb - ta;
@@ -204,7 +221,7 @@ function consolidateDuplicateSubjectCards(rows: any[]): any[] {
       _id: primaryId,
       id: primaryId,
       mergedSubjectIds: ids,
-      asliPrepContent: contents,
+      vishwamEduContent: contents,
       totalContent: contents.length,
       ...(inferredClass ? { classNumber: inferredClass } : {}),
     };
@@ -219,9 +236,10 @@ export default function AdminLearningPaths() {
   const [, setLocation] = useLocation();
   const [loading, setLoading] = useState(true);
   const [subjectsWithContent, setSubjectsWithContent] = useState<any[]>([]);
+  const [catalogProducts, setCatalogProducts] = useState<{ code: string; name: string }[]>([]);
   const [classFilter, setClassFilter] = useState<string>('all');
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
-  const [isAsliPrepExclusive, setIsAsliPrepExclusive] = useState(false);
+  const [isVishwamEduExclusive, setIsVishwamEduExclusive] = useState(false);
 
   useEffect(() => {
     const loadProgram = async () => {
@@ -233,7 +251,7 @@ export default function AdminLearningPaths() {
         });
         if (res.ok) {
           const data = await res.json();
-          setIsAsliPrepExclusive(resolveIsAsliPrepExclusive(data?.user));
+          setIsVishwamEduExclusive(resolveIsVishwamEduExclusive(data?.user));
         }
       } catch {
         /* ignore */
@@ -266,14 +284,24 @@ export default function AdminLearningPaths() {
   }, [subjectsWithContent, classFilter]);
 
   const filteredSubjectsWithContent = useMemo(() => {
-    return subjectsWithContent.filter((subj: any) => {
-      if (!subjectMatchesClassFilter(subj, classFilter)) return false;
-      if (subjectFilter === 'all') return true;
-      return (
-        extractPlainSubjectName(subj.name || '').toLowerCase() ===
-        subjectFilter.toLowerCase()
-      );
-    });
+    return subjectsWithContent
+      .map((subj: any) => {
+        let items = (subj.vishwamEduContent || []).filter((c: any) => isActiveCatalogContent(c));
+        if (classFilter !== 'all') {
+          items = items.filter((c: any) => contentMatchesClassFilter(c, classFilter));
+        }
+        return {
+          ...subj,
+          vishwamEduContent: items,
+          totalContent: items.length,
+        };
+      })
+      .filter((subj: any) => {
+        if ((subj.vishwamEduContent?.length ?? 0) === 0) return false;
+        if (!subjectMatchesClassFilter(subj, classFilter)) return false;
+        if (subjectFilter === 'all') return true;
+        return subjectNameMatchesFilter(subj.name || '', subjectFilter);
+      });
   }, [subjectsWithContent, classFilter, subjectFilter]);
 
   const tableRows = useMemo(() => {
@@ -281,6 +309,10 @@ export default function AdminLearningPaths() {
       .map((subj: any) => {
         const classLabel = getLearningPathClassLabel(subj) || 'Unassigned';
         const displayName = extractPlainSubjectName(subj.name || '');
+        const productCode = resolveRowProductCode(subj);
+        const productName = productCode
+          ? productLabel(productCode, catalogProducts)
+          : '—';
         const primaryId = String(subj._id || subj.id);
         const mergedIds: string[] = Array.isArray(subj.mergedSubjectIds)
           ? subj.mergedSubjectIds.map(String)
@@ -294,7 +326,8 @@ export default function AdminLearningPaths() {
           key: mergedIds.slice().sort().join('-'),
           classLabel,
           displayName,
-          itemCount: subj.totalContent || subj.asliPrepContent?.length || 0,
+          productName,
+          itemCount: subj.totalContent || subj.vishwamEduContent?.length || 0,
           viewHref,
         };
       })
@@ -308,12 +341,12 @@ export default function AdminLearningPaths() {
         if (classCmp !== 0) return classCmp;
         return a.displayName.localeCompare(b.displayName, undefined, { sensitivity: 'base' });
       });
-  }, [filteredSubjectsWithContent]);
+  }, [filteredSubjectsWithContent, catalogProducts]);
 
   const totalContentItemsInView = useMemo(
     () =>
       filteredSubjectsWithContent.reduce(
-        (sum: number, subj: any) => sum + (subj.asliPrepContent?.length || 0),
+        (sum: number, subj: any) => sum + (subj.vishwamEduContent?.length || 0),
         0
       ),
     [filteredSubjectsWithContent]
@@ -332,10 +365,13 @@ export default function AdminLearningPaths() {
         'Content-Type': 'application/json',
       };
 
-      const [subjectsResponse, contentResponse] = await Promise.all([
+      const [subjectsResponse, contentResponse, workspace] = await Promise.all([
         fetch(`${API_BASE_URL}/api/admin/subjects`, { headers }),
         fetch(`${API_BASE_URL}/api/admin/learning-paths/content`, { headers }),
+        fetchAdminProductWorkspace(),
       ]);
+
+      setCatalogProducts((workspace?.products || []).map((p) => ({ code: p.code, name: p.name })));
 
       let subjectsArray: any[] = [];
       if (subjectsResponse.ok) {
@@ -368,7 +404,7 @@ export default function AdminLearningPaths() {
       for (const subject of subjectsArray) {
         if (!isActiveCatalogSubject(subject)) continue;
         const subjectId = String(subject._id || subject.id);
-        const asliPrepContent = (bySubjectId.get(subjectId) || [])
+        const vishwamEduContent = (bySubjectId.get(subjectId) || [])
           .slice()
           .sort((a: any, b: any) => {
             const ta = a?.createdAt ? new Date(a.createdAt).getTime() : 0;
@@ -383,8 +419,9 @@ export default function AdminLearningPaths() {
           description: subject.description || '',
           board: subject.board || '',
           classNumber: subject.classNumber,
-          asliPrepContent,
-          totalContent: asliPrepContent.length,
+          productCode: subject.productCode,
+          vishwamEduContent,
+          totalContent: vishwamEduContent.length,
         });
       }
 
@@ -412,7 +449,7 @@ export default function AdminLearningPaths() {
           description: `Content for ${nameFromPopulate}`,
           board: first?.board || '',
           classNumber: first?.classNumber,
-          asliPrepContent: sorted,
+          vishwamEduContent: sorted,
           totalContent: sorted.length,
         });
       });
@@ -420,7 +457,7 @@ export default function AdminLearningPaths() {
       const consolidated = consolidateDuplicateSubjectCards(merged).filter(
         (row) =>
           isActiveCatalogSubject(row) &&
-          (row.asliPrepContent?.length ?? 0) > 0
+          (row.vishwamEduContent?.length ?? 0) > 0
       );
       setSubjectsWithContent(consolidated);
     } catch (error) {
@@ -429,7 +466,7 @@ export default function AdminLearningPaths() {
     } finally {
       setLoading(false);
     }
-  }, [isAsliPrepExclusive]);
+  }, [isVishwamEduExclusive]);
 
   useEffect(() => {
     void loadLearningPaths();
@@ -522,6 +559,7 @@ export default function AdminLearningPaths() {
               <TableRow>
                 <TableHead className="w-[120px]">Class</TableHead>
                 <TableHead>Subject</TableHead>
+                <TableHead className="w-[160px]">Product</TableHead>
                 <TableHead className="w-[100px] text-right">Items</TableHead>
                 <TableHead className="w-[140px] text-right">Action</TableHead>
               </TableRow>
@@ -539,6 +577,7 @@ export default function AdminLearningPaths() {
                     </Badge>
                   </TableCell>
                   <TableCell className="font-medium text-slate-900">{row.displayName}</TableCell>
+                  <TableCell className="text-sm text-slate-600">{row.productName}</TableCell>
                   <TableCell className="text-right text-slate-600">{row.itemCount}</TableCell>
                   <TableCell className="text-right">
                     <Button

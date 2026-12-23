@@ -7,6 +7,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import Navigation from "@/components/navigation";
+import { SwitchProductCard } from "@/components/product/SwitchProductCard";
+import { isDesktopApp } from "@/lib/is-desktop-app";
+import { cn } from "@/lib/utils";
 import { 
   User, 
   Settings, 
@@ -18,18 +21,41 @@ import {
   Camera
 } from "lucide-react";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { useLocation } from "wouter";
+import { AccountScreenMobile } from "@/components/desktop/AccountScreenMobile";
 import { useToast } from "@/hooks/use-toast";
 import { API_BASE_URL, apiFetch } from "@/lib/api-config";
 import { dedupeStudentExamResults } from "@/lib/dedupe-exam-results";
+import { LMS_ABACUS_ROUTES } from "@/lib/lms-abacus-routes";
+import {
+  hasAbacusAccess,
+  isLmsAbacusEmbed,
+  isStandaloneAbacusPortal,
+  schoolHasOmrAccess,
+  showStudentLmsAbacusFeatures,
+} from "@/lib/product-access";
+import { ABACUS_ROUTES } from "@/lib/abacus-routes";
 import {
   buildWeeklyActivityStats,
   computeProfileOverviewStats,
   getExamIdFromResult,
 } from "@/lib/profile-overview-stats";
 
+function studentAbacusMyResultsHref(
+  user: { role?: string } | null | undefined,
+): string | undefined {
+  if (!user || user.role !== "student" || !hasAbacusAccess(user)) return undefined;
+  if (isStandaloneAbacusPortal(user)) return ABACUS_ROUTES.resultsHistory;
+  if (isLmsAbacusEmbed(user) || showStudentLmsAbacusFeatures(user)) {
+    return LMS_ABACUS_ROUTES.student.practiceResults;
+  }
+  return undefined;
+}
+
 // User ID now comes from authenticated user (/api/auth/me)
 
 export default function Profile() {
+  const [, setLocation] = useLocation();
   const [isEditing, setIsEditing] = useState(false);
   const [editedProfile, setEditedProfile] = useState<any>({});
   const isMobile = useIsMobile();
@@ -269,8 +295,8 @@ export default function Profile() {
   if (!user) {
     return (
       <>
-        <Navigation />
-        <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-24 pb-8">
+        {!isDesktopApp() && <Navigation />}
+        <div className={cn("w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-24 pb-8", isDesktopApp() && "pt-8")}>
           <Card>
             <CardContent className="p-12 text-center">
               <User className="w-16 h-16 mx-auto text-gray-400 mb-4" />
@@ -295,7 +321,9 @@ export default function Profile() {
   const displayBoard =
     user?.curriculumBoard && String(user.curriculumBoard).trim() !== ""
       ? String(user.curriculumBoard).toUpperCase()
-      : user?.board && String(user.board).toUpperCase() !== "ASLI_EXCLUSIVE_SCHOOLS"
+      : user?.board &&
+          String(user.board).toUpperCase() !== "ASLI_EXCLUSIVE_SCHOOLS" &&
+          String(user.board).toUpperCase() !== "VISHWAM_EDU"
         ? String(user.board).toUpperCase()
         : user?.board || "";
 
@@ -413,10 +441,30 @@ export default function Profile() {
     </Card>
   );
 
+  const signOut = () => {
+    localStorage.removeItem("authToken");
+    localStorage.removeItem("user");
+    setLocation("/auth/login");
+  };
+
+  if (isDesktopApp()) {
+    return (
+      <AccountScreenMobile
+        name={user.fullName}
+        email={user.email}
+        roleLabel="Student"
+        onLogout={signOut}
+        myReportsHref={studentAbacusMyResultsHref(user)}
+        omrResultsHref={schoolHasOmrAccess(user) ? "/student/omr-results" : undefined}
+        omrLeaderboardHref={schoolHasOmrAccess(user) ? "/student/omr-leaderboard" : undefined}
+      />
+    );
+  }
+
   return (
     <>
       <Navigation />
-      <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-24 pb-8">
+      <div className={cn("w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-24", isDesktopApp() ? "pb-20" : "pb-8")}>
         
         {/* Profile Header */}
         <Card className="mb-8 overflow-visible min-w-0">
@@ -524,6 +572,7 @@ export default function Profile() {
         </Card>
 
         <div className="space-y-3 sm:space-y-4 lg:space-y-6 sm:p-6 lg:p-8">
+                <SwitchProductCard className="flex w-full items-center gap-3 rounded-2xl border border-slate-200 bg-white p-4 text-left transition-colors hover:border-emerald-400 hover:bg-emerald-50/40" />
                 {profileSettingsSection}
 
                 {/* Performance Stats */}

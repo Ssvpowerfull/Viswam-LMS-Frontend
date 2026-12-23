@@ -13,10 +13,13 @@ import {
 } from "@/components/ui/dialog";
 import Navigation from "@/components/navigation";
 import { StudentEcosystemHeader, StudentBottomNav } from "@/components/learning-ecosystem";
+import { isDesktopApp } from "@/lib/is-desktop-app";
+import { cn } from "@/lib/utils";
 import { usePageTitle } from "@/hooks/use-page-title";
+import { PRODUCT_NAME } from "@/lib/brand";
 import {
   filterContentsBySchoolProgram,
-  resolveIsAsliPrepExclusive,
+  resolveIsVishwamEduExclusive,
 } from "@/lib/school-program";
 import {
   buildTodaysTasksContentList,
@@ -282,7 +285,9 @@ function buildSessionTimeBaselineFromCache() {
   };
 }
 
-export default function Dashboard() {
+import StudentHomeMobile from "@/components/desktop/student/StudentHomeMobile";
+
+function DashboardWeb() {
   usePageTitle("Dashboard");
   const [, setLocation] = useLocation();
   const isMobile = useIsMobile();
@@ -428,7 +433,7 @@ export default function Dashboard() {
 
         const filtered = filterContentsBySchoolProgram(
           bootstrap.contents || [],
-          resolveIsAsliPrepExclusive(bootstrap.user),
+          resolveIsVishwamEduExclusive(bootstrap.user),
         );
         setAllContent(filtered);
 
@@ -621,7 +626,7 @@ export default function Dashboard() {
               id: subjectId,
               name,
               progress,
-              trend: (progress >= 70 ? 'up' : progress >= 50 ? 'neutral' : 'down') as const,
+              trend: (progress >= 70 ? 'up' : progress >= 50 ? 'neutral' : 'down') as 'up' | 'neutral' | 'down',
               currentTopic: `${name} - Learning path`,
               color: colors[idx % colors.length],
             };
@@ -669,7 +674,7 @@ export default function Dashboard() {
         const token = localStorage.getItem('authToken');
         if (!token) return;
 
-        const response = await fetch(`${API_BASE_URL}/api/student/asli-prep-content`, {
+        const response = await fetch(`${API_BASE_URL}/api/student/vishwam-edu-content`, {
           headers: {
             'Authorization': `Bearer ${token}`,
             'Content-Type': 'application/json',
@@ -681,7 +686,7 @@ export default function Dashboard() {
         const data = await response.json();
         const fetchedContent = data.data || data || [];
 
-        const homeworkResponse = await fetch(`${API_BASE_URL}/api/student/asli-prep-content?type=Homework`, {
+        const homeworkResponse = await fetch(`${API_BASE_URL}/api/student/vishwam-edu-content?type=Homework`, {
           headers: {
             'Authorization': `Bearer ${token}`,
             'Content-Type': 'application/json',
@@ -707,7 +712,7 @@ export default function Dashboard() {
         setAllContent(
           filterContentsBySchoolProgram(
             Array.from(contentMap.values()),
-            resolveIsAsliPrepExclusive(user),
+            resolveIsVishwamEduExclusive(user),
           ),
         );
       } catch (error) {
@@ -715,7 +720,7 @@ export default function Dashboard() {
       }
     }, 400);
     return () => window.clearTimeout(timer);
-  }, [user?.isAsliPrepExclusive, user?.assignedAdmin?.isAsliPrepExclusive]);
+  }, [user?.isVishwamEduExclusive, user?.assignedAdmin?.isVishwamEduExclusive]);
 
   // Track study time using timestamp module (ignores background time)
   useEffect(() => {
@@ -939,7 +944,7 @@ export default function Dashboard() {
         }
 
         // Fetch all content
-        const contentResponse = await fetch(`${API_BASE_URL}/api/student/asli-prep-content`, {
+        const contentResponse = await fetch(`${API_BASE_URL}/api/student/vishwam-edu-content`, {
           headers: {
             'Authorization': `Bearer ${token}`,
             'Content-Type': 'application/json',
@@ -1007,7 +1012,7 @@ export default function Dashboard() {
 
         const programFiltered = filterContentsBySchoolProgram(
           allContent,
-          resolveIsAsliPrepExclusive(user)
+          resolveIsVishwamEduExclusive(user)
         );
         setScheduleAllContent(programFiltered);
 
@@ -1062,7 +1067,7 @@ export default function Dashboard() {
     };
 
     fetchScheduleItems();
-  }, [user?.isAsliPrepExclusive, user?.assignedAdmin?.isAsliPrepExclusive, user?._id]);
+  }, [user?.isVishwamEduExclusive, user?.assignedAdmin?.isVishwamEduExclusive, user?._id]);
 
   // When library content loads, refresh Today's Tasks so non-video types appear
   useEffect(() => {
@@ -1072,7 +1077,7 @@ export default function Dashboard() {
 
     const programFiltered = filterContentsBySchoolProgram(
       raw,
-      resolveIsAsliPrepExclusive(user)
+      resolveIsVishwamEduExclusive(user)
     );
     setScheduleAllContent(programFiltered);
 
@@ -1619,7 +1624,7 @@ export default function Dashboard() {
   const recommendedVideos = [];
 
   return (
-    <div className="viswam-student-app">
+    <div className={cn("viswam-student-app", isDesktopApp() && "pb-20")}>
       <Navigation />
       <div className="viswam-student-main relative z-10 mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 pt-responsive">
         <div className="mt-4 sm:mt-6">
@@ -2274,7 +2279,7 @@ export default function Dashboard() {
                 <div className="flex items-center justify-between">
                   <CardTitle className="bg-gradient-to-r from-orange-600 via-orange-400 to-teal-500 bg-clip-text text-transparent">Your Learning Progress</CardTitle>
                   <Badge className="bg-gradient-to-r from-orange-400 to-teal-500 text-white shadow-lg">
-                    VISWAM LMS
+                    {PRODUCT_NAME}
                   </Badge>
                 </div>
               </CardHeader>
@@ -2708,4 +2713,11 @@ export default function Dashboard() {
       <StudentBottomNav />
     </div>
   );
+}
+
+export default function Dashboard() {
+  if (isDesktopApp()) {
+    return <StudentHomeMobile />;
+  }
+  return <DashboardWeb />;
 }

@@ -50,7 +50,9 @@ import {
   AdminProductBadge,
   adminPrimaryBtn,
   adminDestructiveBtn,
+  classLicensedInAssignment,
   resolveProductCodeForClassNumber,
+  resolveProductCodesForClassNumber,
 } from '@/components/admin/admin-ui';
 
 interface Student {
@@ -101,10 +103,16 @@ type ClassDashboardProps = {
   schoolAdminId?: string;
   /** School admin: view classes and assigned roster only. */
   readOnly?: boolean;
+  /** Desktop native shell — match mobile school workspace (read-only, compact). */
+  mobileParity?: boolean;
 };
 
-const ClassDashboard = ({ schoolAdminId, readOnly: readOnlyProp }: ClassDashboardProps = {}) => {
-  const readOnly = readOnlyProp ?? !schoolAdminId;
+const ClassDashboard = ({
+  schoolAdminId,
+  readOnly: readOnlyProp,
+  mobileParity = false,
+}: ClassDashboardProps = {}) => {
+  const readOnly = mobileParity || (readOnlyProp ?? !schoolAdminId);
   const uiVariant = schoolAdminId ? ('premium' as const) : ('default' as const);
   const adminApi = (path: string) => schoolAdminApiUrl(path, schoolAdminId);
   const { toast } = useToast();
@@ -258,7 +266,7 @@ const ClassDashboard = ({ schoolAdminId, readOnly: readOnlyProp }: ClassDashboar
       
       // Use the data directly from backend (already grouped by class)
       console.log('Classes data received:', data);
-      console.log('Classes with classNumber and assignedSubjects:', data.map(c => ({ 
+      console.log('Classes with classNumber and assignedSubjects:', data.map((c: Class) => ({
         id: c.id,
         name: c.name, 
         classNumber: c.classNumber,
@@ -272,7 +280,7 @@ const ClassDashboard = ({ schoolAdminId, readOnly: readOnlyProp }: ClassDashboar
       // Set mock data for development
       setClasses([
         {
-          id: '10A',
+          id: '10A', classNumber: '10',
           name: 'Class 10A',
           description: 'Grade 10 Section A',
           subject: 'General',
@@ -285,7 +293,7 @@ const ClassDashboard = ({ schoolAdminId, readOnly: readOnlyProp }: ClassDashboar
           createdAt: new Date().toISOString()
         },
         {
-          id: '12B',
+          id: '12B', classNumber: '12',
           name: 'Class 12B',
           description: 'Grade 12 Section B',
           subject: 'General',
@@ -539,6 +547,15 @@ const ClassDashboard = ({ schoolAdminId, readOnly: readOnlyProp }: ClassDashboar
     resolveProductCodeForClassNumber(c.classNumber, assignments) ||
     '';
 
+  const classProductCodes = (c: Class) => {
+    const licensed = resolveProductCodesForClassNumber(c.classNumber, assignments);
+    if (c.productCode) {
+      const code = c.productCode.toUpperCase();
+      return licensed.includes(code) ? licensed : [code, ...licensed];
+    }
+    return licensed.length ? licensed : [classProductCode(c)].filter(Boolean);
+  };
+
   const filteredClasses = classes.filter((classItem) => {
     const matchesSearch =
       classItem.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -548,19 +565,38 @@ const ClassDashboard = ({ schoolAdminId, readOnly: readOnlyProp }: ClassDashboar
         .toLowerCase()
         .includes(searchTerm.toLowerCase());
     const matchesProduct =
-      selectedProduct === 'all' || classProductCode(classItem) === selectedProduct;
+      selectedProduct === 'all' ||
+      (() => {
+        const assignment = assignments.find((a) => a.productCode === selectedProduct);
+        return assignment
+          ? classLicensedInAssignment(assignment, classItem.classNumber)
+          : classProductCode(classItem) === selectedProduct;
+      })();
     return matchesSearch && matchesProduct;
   });
 
   const classesByProduct = useMemo(() => {
     const map = new Map<string, Class[]>();
-    for (const c of filteredClasses) {
-      const code = classProductCode(c) || '_other';
-      if (!map.has(code)) map.set(code, []);
-      map.get(code)!.push(c);
+    const assignedCodes = assignments.map((a) => a.productCode).filter(Boolean);
+
+    for (const code of assignedCodes) {
+      const assignment = assignments.find((a) => a.productCode === code);
+      if (!assignment) continue;
+      const list = filteredClasses.filter((c) =>
+        classLicensedInAssignment(assignment, c.classNumber),
+      );
+      if (list.length) map.set(code, list);
     }
+
+    const covered = new Set<string>();
+    for (const list of map.values()) {
+      for (const c of list) covered.add(c.id);
+    }
+    const orphans = filteredClasses.filter((c) => !covered.has(c.id));
+    if (orphans.length) map.set('_other', orphans);
+
     return map;
-  }, [filteredClasses, assignments, products]);
+  }, [filteredClasses, assignments]);
 
   const productFilterOptions = useMemo(() => {
     const codes = new Set<string>();
@@ -578,12 +614,16 @@ const ClassDashboard = ({ schoolAdminId, readOnly: readOnlyProp }: ClassDashboar
     <AdminPageShell
       variant={uiVariant}
       title="Classes"
+      embedded={mobileParity}
       description={
-        readOnly
-          ? 'View licensed classes and the teachers and students assigned to each class.'
-          : 'Manage classes, teachers, and students for this school.'
+        mobileParity
+          ? undefined
+          : readOnly
+            ? 'View licensed classes and the teachers and students assigned to each class.'
+            : 'Manage classes, teachers, and students for this school.'
       }
     >
+      {!mobileParity ? (
       <AdminStatGrid
         variant={uiVariant}
         stats={[
@@ -597,6 +637,24 @@ const ClassDashboard = ({ schoolAdminId, readOnly: readOnlyProp }: ClassDashboar
           { label: 'Products', value: productFilterOptions.length, icon: BookOpen },
         ]}
       />
+      ) : null}
+
+      {assignments.length > 0 ? (
+        <AdminPanel variant={uiVariant}>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+              Licensed products
+            </span>
+            {assignments.map((row) => (
+              <AdminProductBadge
+                key={row.productCode}
+                productCode={row.productCode}
+                products={products}
+              />
+            ))}
+          </div>
+        </AdminPanel>
+      ) : null}
 
         <Tabs defaultValue="classes" className="space-y-4">
           <AdminTabsList variant={uiVariant}>
@@ -614,6 +672,7 @@ const ClassDashboard = ({ schoolAdminId, readOnly: readOnlyProp }: ClassDashboar
 
           <TabsContent value="classes" className="space-y-4">
             <AdminPanel variant={uiVariant}>
+              {!mobileParity ? (
               <div className="flex flex-col md:flex-row gap-4 items-center justify-between">
                 <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center w-full md:w-auto">
                   <div className="relative flex-1 sm:flex-initial">
@@ -676,6 +735,7 @@ const ClassDashboard = ({ schoolAdminId, readOnly: readOnlyProp }: ClassDashboar
                   )}
                 </div>
               </div>
+              ) : null}
             </AdminPanel>
 
           {filteredClasses.length > 0 ? (
@@ -708,11 +768,15 @@ const ClassDashboard = ({ schoolAdminId, readOnly: readOnlyProp }: ClassDashboar
                         <h3 className="font-semibold text-slate-900 truncate">
                           {getClassDisplayTitle(classItem.classNumber, classItem.name)}
                         </h3>
-                        <AdminProductBadge
-                          productCode={classProductCode(classItem)}
-                          products={products}
-                          className="mt-1"
-                        />
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {classProductCodes(classItem).map((code) => (
+                            <AdminProductBadge
+                              key={code}
+                              productCode={code}
+                              products={products}
+                            />
+                          ))}
+                        </div>
                       </div>
                     </div>
                     <Badge variant="outline" className="shrink-0 border-emerald-200 text-emerald-800 bg-emerald-50">
@@ -854,8 +918,7 @@ const ClassDashboard = ({ schoolAdminId, readOnly: readOnlyProp }: ClassDashboar
                   <div className="flex justify-end mt-4 pt-4 border-t border-sky-200">
                     <Button 
                       size="sm" 
-                      variant="outline" 
-                      className="border-red-200 text-red-700 hover:bg-red-50"
+                      variant="destructive" 
                       onClick={(e) => {
                         e.stopPropagation();
                         handleDeleteClass(classItem.id);

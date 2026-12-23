@@ -5,8 +5,10 @@ import { Link } from "wouter";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
 import { ViswamLogo } from "@/components/brand/ViswamLogo";
+import { PortalNavButton } from "@/components/portal/PortalNavButton";
 import { cn } from "@/lib/utils";
 import { useViswamNativeShell } from "@/hooks/use-viswam-native-shell";
+import { isDesktopApp } from "@/lib/is-desktop-app";
 
 export type PremiumNavItem = {
   id: string;
@@ -24,6 +26,8 @@ type PremiumDashboardShellProps = {
   activeId: string;
   onNavChange: (id: string) => void;
   onLogout: () => void;
+  onOpenAbacus?: () => void;
+  onOpenViswam?: () => void;
   userName?: string;
   userEmail?: string;
   children: React.ReactNode;
@@ -44,6 +48,8 @@ export function PremiumDashboardShell({
   activeId,
   onNavChange,
   onLogout,
+  onOpenAbacus,
+  onOpenViswam,
   userName,
   userEmail,
   children,
@@ -56,6 +62,7 @@ export function PremiumDashboardShell({
 }: PremiumDashboardShellProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const nativeShell = useViswamNativeShell();
+  const desktopApp = isDesktopApp();
   const bottomItems = (mobileNavItems ?? navItems).slice(0, 5);
   const showMobileBar = !hideMobileNav && !nativeShell && bottomItems.length > 0;
 
@@ -154,36 +161,42 @@ export function PremiumDashboardShell({
       <header className="viswam-premium-topnav">
         <div
           className={cn(
-            "viswam-premium-topnav-inner",
+            "viswam-premium-topnav-inner relative",
             useRightSidebar && "viswam-premium-topnav-inner--sidebar-right",
           )}
         >
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2 z-[2]">
             <ViswamLogo subtitle={subtitle} variant="dark" size="sm" showCompany={false} />
           </div>
 
-          {!useRightSidebar ? (
-            <nav className="viswam-premium-nav-scroll hidden md:flex" aria-label="Main">
+          {onOpenAbacus || onOpenViswam ? (
+            <div className="pointer-events-none absolute inset-x-0 top-1/2 z-[1] flex -translate-y-1/2 justify-center px-24">
+              <div className="pointer-events-auto">
+                {onOpenAbacus ? (
+                  <PortalNavButton portal="abacus" onClick={onOpenAbacus} />
+                ) : onOpenViswam ? (
+                  <PortalNavButton portal="viswam" onClick={onOpenViswam} />
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
+          {!useRightSidebar && !desktopApp ? (
+            <nav className="viswam-premium-nav-scroll hidden md:flex z-[2]" aria-label="Main">
               {navItems.map((item) => renderNavPill(item))}
             </nav>
           ) : (
             <div className="hidden lg:block flex-1" aria-hidden />
           )}
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2 z-[2]">
             <div className="hidden lg:flex flex-col items-end max-w-[140px]">
               <span className="truncate text-xs font-semibold text-slate-900">{userName || "User"}</span>
               {userEmail ? (
                 <span className="truncate text-[10px] text-slate-500">{userEmail}</span>
               ) : null}
             </div>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="hidden sm:inline-flex text-slate-600 hover:text-slate-900"
-              onClick={onLogout}
-            >
+            <Button type="button" variant="outline" size="sm" className="hidden sm:inline-flex" onClick={onLogout}>
               <LogOut className="h-4 w-4 mr-1.5" />
               Sign out
             </Button>
@@ -204,6 +217,15 @@ export function PremiumDashboardShell({
                   {userEmail ? <p className="text-xs text-slate-500 truncate">{userEmail}</p> : null}
                 </div>
                 <nav className="flex-1 space-y-1 overflow-y-auto">{renderSidebarNav(() => setMenuOpen(false))}</nav>
+                {onOpenAbacus ? (
+                  <div className="mt-4 flex justify-center">
+                    <PortalNavButton portal="abacus" onClick={() => { setMenuOpen(false); onOpenAbacus(); }} />
+                  </div>
+                ) : onOpenViswam ? (
+                  <div className="mt-4 flex justify-center">
+                    <PortalNavButton portal="viswam" onClick={() => { setMenuOpen(false); onOpenViswam(); }} />
+                  </div>
+                ) : null}
                 <Button type="button" variant="outline" className="mt-4 w-full" onClick={onLogout}>
                   <LogOut className="h-4 w-4 mr-2" />
                   Sign out
@@ -233,7 +255,7 @@ export function PremiumDashboardShell({
       </div>
 
       {showMobileBar ? (
-      <div className="viswam-premium-mobile-bar md:hidden">
+      <div className={cn("viswam-premium-mobile-bar", !desktopApp && "md:hidden")}>
         {bottomItems.map((item) => {
           const Icon = item.icon;
           const isActive = activeId === item.id;

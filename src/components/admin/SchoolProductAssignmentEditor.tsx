@@ -24,6 +24,8 @@ import {
   isLevelBasedProduct,
   type Product,
 } from "@/lib/products";
+import { licensableProducts } from "@/lib/product-groups";
+import { academicStreamLabel } from "@/lib/academic-streams";
 import { cn } from "@/lib/utils";
 
 export type ClassStrengthSlot = {
@@ -210,6 +212,56 @@ export function normalizeAssignmentsFromApi(
   return assignmentsFromLegacy(productCodes || [], schoolDetails, catalogProducts);
 }
 
+/** Fill enabled class slots with the default max-students value. */
+export function applyDefaultStrengthToRows(
+  rows: ProductAssignmentRow[],
+  defaultStrength: string,
+  mode: "empty" | "all" = "empty",
+): ProductAssignmentRow[] {
+  const n = String(defaultStrength || "").trim();
+  if (!n || Number(n) <= 0) return rows;
+  return rows.map((row) => ({
+    ...row,
+    classSlots: row.classSlots.map((slot) => {
+      if (!slot.enabled) return slot;
+      if (mode === "all" || !String(slot.maxStrength).trim()) {
+        return { ...slot, maxStrength: n };
+      }
+      return slot;
+    }),
+  }));
+}
+
+export const DEFAULT_CLASS_MAX_STRENGTH = "40";
+
+/** Apply default max students + all subjects before save validation. */
+export function prepareAssignmentRowsForSave(
+  rows: ProductAssignmentRow[],
+  catalogProducts: Product[] = [],
+  defaultStrength?: string,
+): ProductAssignmentRow[] {
+  const userDefault = String(defaultStrength || "").trim();
+  let prepared = applyDefaultStrengthToRows(rows, userDefault, "empty");
+  if (!prepared.some((row) => assignmentToApiPayload(row))) {
+    prepared = applyDefaultStrengthToRows(prepared, DEFAULT_CLASS_MAX_STRENGTH, "empty");
+  }
+  return prepared.map((row) => {
+    const product = catalogProducts.find((p) => p.code === row.productCode);
+    if (!product) return row;
+    return {
+      ...row,
+      classSlots: row.classSlots.map((slot) => {
+        if (!slot.enabled) return slot;
+        const available = getSubjectsForClass(product, slot.classNumber);
+        if (available.length && !slot.subjects?.length) {
+          return { ...slot, subjects: [...available] };
+        }
+        return slot;
+      }),
+    };
+  });
+}
+
 export function isAssignmentRowValid(
   row: ProductAssignmentRow,
   catalogProducts: Product[] = [],
@@ -219,8 +271,6 @@ export function isAssignmentRowValid(
   if (!product) return true;
   for (const slot of row.classSlots.filter((s) => s.enabled)) {
     if (Number(slot.maxStrength) <= 0) return false;
-    const available = getSubjectsForClass(product, slot.classNumber);
-    if (available.length > 0 && !(slot.subjects?.length)) return false;
   }
   return true;
 }
@@ -279,7 +329,7 @@ function ClassSubjectMultiSelect({
           className={cn(
             "h-9 w-full justify-between text-left font-normal text-xs",
             fieldClass,
-            selected.length === 0 && "text-slate-500 border-violet-200",
+            !selected?.length && "text-slate-500 border-violet-200",
           )}
         >
           <span className="flex items-center gap-1.5 truncate">
@@ -320,7 +370,7 @@ function ClassSubjectMultiSelect({
               <li key={name}>
                 <label className="flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-slate-50 cursor-pointer text-sm">
                   <Checkbox checked={checked} onCheckedChange={() => toggle(name)} />
-                  <span>{name}</span>
+                  <span>{academicStreamLabel(name)}</span>
                 </label>
               </li>
             );
@@ -341,6 +391,8 @@ type Props = {
   onChange: (rows: ProductAssignmentRow[]) => void;
   catalogProducts: Product[];
   fieldClass?: string;
+  defaultMaxStrength?: string;
+  onDefaultMaxStrengthChange?: (value: string) => void;
 };
 
 export function SchoolProductAssignmentEditor({
@@ -348,7 +400,14 @@ export function SchoolProductAssignmentEditor({
   onChange,
   catalogProducts,
   fieldClass = "",
+  defaultMaxStrength: controlledDefaultMaxStrength,
+  onDefaultMaxStrengthChange,
 }: Props) {
+  const assignableProducts = licensableProducts(catalogProducts);
+  const [internalDefaultMaxStrength, setInternalDefaultMaxStrength] = useState("");
+  const defaultMaxStrength = controlledDefaultMaxStrength ?? internalDefaultMaxStrength;
+  const setDefaultMaxStrength = onDefaultMaxStrengthChange ?? setInternalDefaultMaxStrength;
+
   const updateRow = (id: string, patch: Partial<ProductAssignmentRow>) => {
     onChange(rows.map((r) => (r.id === id ? { ...r, ...patch } : r)));
   };
@@ -366,9 +425,16 @@ export function SchoolProductAssignmentEditor({
 
   const onProductSelect = (rowId: string, productCode: string) => {
     const product = catalogProducts.find((p) => p.code === productCode);
+    let classSlots = productCode && product ? slotsFromProduct(product) : [];
+    const defaultN = String(defaultMaxStrength || "").trim();
+    if (defaultN && Number(defaultN) > 0) {
+      classSlots = classSlots.map((slot) =>
+        slot.enabled ? { ...slot, maxStrength: defaultN } : slot,
+      );
+    }
     updateRow(rowId, {
       productCode,
-      classSlots: productCode && product ? slotsFromProduct(product) : [],
+      classSlots,
     });
   };
 
@@ -397,14 +463,51 @@ export function SchoolProductAssignmentEditor({
     });
   };
 
+  const applyDefaultToRows = (mode: "empty" | "all") => {
+    onChange(applyDefaultStrengthToRows(rows, defaultMaxStrength, mode));
+  };
+
   return (
     <div className="space-y-4 sm:col-span-2 lg:col-span-3">
       <div>
-        <Label>Book products sold to this school *</Label>
+        <Label>Products &amp; student strength *</Label>
         <p className="text-xs text-slate-500 mt-1.5 max-w-3xl">
-          Choose a product — classes or levels from that catalog appear below. Enter max students
-          per slot and select which subjects (or categories) this school licenses.
+          Enter a default count, then pick products — or use Apply to fill every class/level slot at
+          once. Choose products and enter max students per slot and select which subjects (or
+          stream combinations like M, MP, MPC) each class can access.
+          categories) this school licenses.
         </p>
+      </div>
+
+      <div className="rounded-xl border border-slate-200/90 bg-slate-50/80 p-4 space-y-3 max-w-md">
+        <div className="space-y-1.5">
+          <Label htmlFor="default-max-students">Default max students (optional)</Label>
+          <Input
+            id="default-max-students"
+            type="number"
+            min={1}
+            placeholder="e.g. 40 — fills empty class slots"
+            className={cn("h-10", fieldClass)}
+            value={defaultMaxStrength}
+            onChange={(e) => {
+              const digits = e.target.value.replace(/\D/g, "");
+              setDefaultMaxStrength(digits);
+              if (digits && Number(digits) > 0) {
+                onChange(applyDefaultStrengthToRows(rows, digits, "empty"));
+              }
+            }}
+          />
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="rounded-lg"
+          disabled={!defaultMaxStrength.trim() || Number(defaultMaxStrength) <= 0}
+          onClick={() => applyDefaultToRows("all")}
+        >
+          Apply to all class slots
+        </Button>
       </div>
 
       <div className="space-y-5">
@@ -430,7 +533,7 @@ export function SchoolProductAssignmentEditor({
                       <SelectValue placeholder="Select book product" />
                     </SelectTrigger>
                     <SelectContent>
-                      {catalogProducts.map((p) => (
+                      {assignableProducts.map((p) => (
                         <SelectItem key={p.code} value={p.code}>
                           {p.name}
                         </SelectItem>
@@ -445,9 +548,9 @@ export function SchoolProductAssignmentEditor({
                 ) : null}
                 <Button
                   type="button"
-                  variant="ghost"
+                  variant="destructive"
                   size="icon"
-                  className="text-red-500 hover:text-red-700 hover:bg-red-50 shrink-0"
+                  className="shrink-0"
                   disabled={rows.length <= 1}
                   onClick={() => removeProductRow(row.id)}
                   aria-label="Remove product"
@@ -476,9 +579,9 @@ export function SchoolProductAssignmentEditor({
                           </p>
                           <Button
                             type="button"
-                            variant="ghost"
+                            variant="destructive"
                             size="icon"
-                            className="shrink-0 h-8 w-8 text-slate-400 hover:text-red-600"
+                            className="shrink-0 h-8 w-8"
                             title={`Remove this ${isLevelBasedProduct(product) ? "level" : "class"} from sale`}
                             onClick={() =>
                               updateSlot(row.id, slot.classNumber, { enabled: false })

@@ -262,12 +262,13 @@ background:var(--abacus-frame);
 border:6px solid var(--abacus-frame-border);
 width:100%;
 max-width:690px;
-min-width:650px;
+min-width:0;
 aspect-ratio:690/260;
 border-radius:20px;
 display:flex;
 justify-content:center;
 align-items:center;
+overflow:hidden;
 }
 
 .abacus{
@@ -282,6 +283,7 @@ max-width:676px;
 position:relative;
 padding:5px 0;
 height:100%;
+overflow:hidden;
 }
 
 .rod-line{
@@ -295,7 +297,7 @@ background:var(--wood);
 
 .unit-bar{
 position:absolute;
-top:52px;
+top:20%;
 width:100%;
 height:6px;
 background:var(--wood);
@@ -304,7 +306,7 @@ z-index:2;
 
 .unit-dot{
 position:absolute;
-top:50px;
+top:18%;
 left:50%;
 transform:translateX(-50%);
 width:8px;
@@ -322,8 +324,12 @@ left:50%;
 transform:translateX(-50%);
 border-radius:50px;
 cursor:none;
-transition:top 0.15s ease;
+transition:top 0.15s ease, height 0.15s ease;
 z-index:5;
+}
+
+.viswam-desktop-app .bead{
+cursor:pointer;
 }
 
 #abacus-bead-cursor{
@@ -347,18 +353,25 @@ margin-top:5px;
 display:flex;
 flex-direction:column;
 align-items:center;
+width:100%;
+max-width:676px;
+align-self:center;
 }
 
-#rodValuesRow{
-display:flex;
-justify-content:center;
-gap:10px;
+#rodValuesRow,
+.rod-values-row{
+display:grid;
+grid-template-columns:repeat(13,minmax(0,1fr));
+width:100%;
+gap:0;
 margin-top:8px;
+justify-items:center;
 }
 
 .rod-value-box{
 text-align:center;
-padding:0 17px;
+width:100%;
+padding:0;
 font-size:18px;
 font-weight:bold;
 }
@@ -383,11 +396,16 @@ font-weight:800;
 
 .answer-box{
 margin-top:10px;
-padding:10px;
+padding:12px 14px;
 background:var(--abacus-value-box);
 border:1px solid var(--abacus-border-light);
 border-radius:6px;
-font-weight:600;
+font-weight:700;
+font-size:1.25rem;
+}
+
+.viswam-desktop-app .answer-box{
+font-size:1.5rem;
 }
 
 .question-panel{
@@ -753,13 +771,14 @@ header{
 }
 
 /* ROD VALUES */
-#rodValuesRow{
-    flex-wrap:wrap;
-    gap:5px;
+#rodValuesRow,
+.rod-values-row{
+    grid-template-columns:repeat(13,minmax(0,1fr));
+    gap:0;
 }
 
 .rod-value-box{
-    padding:0 8px;
+    padding:0;
     font-size:14px;
 }
 

@@ -1,18 +1,37 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { useLocation } from "wouter";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogShell, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Checkbox } from "@/components/ui/checkbox";
-import { UsersIcon, UserPlusIcon, EditIcon, TrashIcon, Building2, GraduationCapIcon, BookOpenIcon, SearchIcon, Loader2, XIcon, EyeIcon, Eye, EyeOff } from "lucide-react";
+import { UsersIcon, UserPlusIcon, EditIcon, TrashIcon, Building2, GraduationCapIcon, BookOpenIcon, SearchIcon, Loader2, XIcon, EyeIcon, Eye, EyeOff, Upload, Download, FileSpreadsheet, RotateCcw, Calculator } from "lucide-react";
+import { resetSuperAdminSchoolOttQuota } from "@/lib/ott/quota-api";
 import { useToast } from "@/hooks/use-toast";
 import { API_BASE_URL } from "@/lib/api-config";
-import { fetchProducts, productLabel, type Product } from "@/lib/products";
+import { downloadSchoolCsvTemplate, uploadSchoolsCsv } from "@/lib/school-csv";
+import { SchoolLocationFields } from "@/components/admin/SchoolLocationFields";
+import {
+  resolveDistrictValue,
+  splitDistrictForEdit,
+} from "@/lib/india-locations";
+import { fetchProducts, getProductClassNumbers, productLabel, type Product } from "@/lib/products";
+import { isOpenAccessProduct } from "@/lib/product-groups";
 import {
   SchoolProductAssignmentEditor,
   newProductAssignmentRow,
@@ -20,9 +39,18 @@ import {
   normalizeAssignmentsFromApi,
   assignmentToApiPayload,
   isAssignmentRowValid,
+  prepareAssignmentRowsForSave,
+  type ProductAssignmentApi,
   type ProductAssignmentRow,
 } from "@/components/admin/SchoolProductAssignmentEditor";
 import { cn } from "@/lib/utils";
+import {
+  isValidSchoolCodeInput,
+  sanitizeSchoolCodeInput,
+  suggestSchoolCodeFromName,
+  scrollSchoolFormSection,
+  validateSchoolCoreFields,
+} from "@/lib/school-form-validation";
 import {
   SuperAdminInnerPage,
   SuperAdminToolbar,
@@ -32,6 +60,95 @@ import {
   SA_SCHOOL_CARD,
   SA_INPUT,
 } from "@/components/super-admin/premium";
+import { SchoolAbacusWorkspace } from "@/components/admin/SchoolAbacusWorkspace";
+import {
+  AbacusCategoryLevelFields,
+  productAssignmentRowsIncludeAbacus,
+} from "@/components/admin/AbacusCategoryLevelFields";
+import {
+  fetchAbacusCatalog,
+  fetchAbacusSchoolByLmsAdmin,
+  upsertAbacusSchoolForLmsAdmin,
+  deleteAbacusSchool,
+  type AbacusCategory,
+} from "@/lib/abacus-api";
+
+function schoolHasAbacusProduct(admin: { productCodes?: string[] }) {
+  return (admin.productCodes || []).some((c) => /abacus/i.test(String(c || "")));
+}
+
+function isAbacusCatalogProduct(product?: Pick<Product, "code" | "name"> | null) {
+  return /abacus/i.test(`${product?.code || ""} ${product?.name || ""}`);
+}
+
+function findAbacusProductCode(products: Product[]) {
+  return products.find(isAbacusCatalogProduct)?.code || "ABACUS";
+}
+
+function buildAbacusProductAssignment(products: Product[], maxStrength = 40): ProductAssignmentApi {
+  const productCode = findAbacusProductCode(products);
+  const product = products.find((p) => p.code === productCode);
+  const slots = getProductClassNumbers(product).length ? getProductClassNumbers(product) : ["1", "2", "3"];
+  const strength = Math.max(1, Math.floor(Number(maxStrength) || 40));
+  return {
+    productCode,
+    classesFrom: slots[0],
+    classesTo: slots[slots.length - 1],
+    maxStrength: strength,
+    classLicenses: slots.map((classNumber) => ({
+      classNumber,
+      maxStrength: strength,
+    })),
+  };
+}
+
+function upsertAbacusAssignmentRow(
+  rows: ProductAssignmentRow[],
+  products: Product[],
+): ProductAssignmentRow[] {
+  const code = findAbacusProductCode(products);
+  const product = products.find((p) => p.code === code);
+  const withoutAbacus = rows.filter(
+    (row) => !isAbacusCatalogProduct(products.find((p) => p.code === row.productCode)),
+  );
+  if (!product) {
+    return withoutAbacus.length ? withoutAbacus : [newProductAssignmentRow()];
+  }
+  return [...withoutAbacus, newProductAssignmentRow(code, product)];
+}
+
+function stripAbacusAssignmentRows(
+  rows: ProductAssignmentRow[],
+  products: Product[],
+): ProductAssignmentRow[] {
+  return rows.filter(
+    (row) => !isAbacusCatalogProduct(products.find((p) => p.code === row.productCode)),
+  );
+}
+
+function defaultNonAbacusProduct(products: Product[]) {
+  return (
+    products.find((p) => !isAbacusCatalogProduct(p) && !isOpenAccessProduct(p)) ||
+    products.find((p) => !isAbacusCatalogProduct(p)) ||
+    products[0]
+  );
+}
+
+function stripAbacusFromSchoolProducts<
+  T extends { productCode: string },
+>(productCodes: string[], primaryProductCode: string, productAssignments: T[]) {
+  const productAssignmentsOut = productAssignments.filter((a) => !/abacus/i.test(a.productCode));
+  const productCodesOut = productCodes.filter((c) => !/abacus/i.test(c));
+  let primaryOut = primaryProductCode;
+  if (primaryOut && /abacus/i.test(primaryOut)) {
+    primaryOut = productCodesOut[0] || "";
+  }
+  return {
+    productCodes: productCodesOut,
+    primaryProductCode: primaryOut,
+    productAssignments: productAssignmentsOut,
+  };
+}
 
 /** Visible borders/background on white dialogs (muted/40 was nearly invisible). */
 const SCHOOL_FORM_FIELD_CLASS =
@@ -63,13 +180,14 @@ interface Admin {
   schoolId?: string;
   adminUserId?: string;
   name: string;
+  username: string;
   email: string;
   board?: string;
   primaryProductCode?: string;
   productCodes?: string[];
   productAssignments?: ProductAssignmentRow[];
   curriculumBoard?: string;
-  isAsliPrepExclusive?: boolean;
+  isVishwamEduExclusive?: boolean;
   state?: string;
   place?: string;
   schoolName?: string;
@@ -83,7 +201,9 @@ interface Admin {
   schoolDetails?: SchoolDetailsForm;
   permissions: string[];
   status: string;
+  isActive?: boolean;
   joinDate: string;
+  createdBySuperAdminUsername?: string;
   stats: {
     students: number;
     teachers: number;
@@ -126,18 +246,6 @@ const resolveLogoUrl = (logoUrl?: string): string => {
 
 /** Phone fields: digits only, maximum 10 (Indian mobile). */
 const sanitizePhoneInput = (value: string) => value.replace(/\D/g, "").slice(0, 10);
-
-const sanitizeSchoolCodeInput = (value: string) =>
-  value
-    .toUpperCase()
-    .replace(/\s+/g, "_")
-    .replace(/[^A-Z0-9_-]/g, "")
-    .slice(0, 32);
-
-const isValidSchoolCodeInput = (code: string) => {
-  const c = sanitizeSchoolCodeInput(code);
-  return c.length >= 2 && /^[A-Z][A-Z0-9_-]*$/.test(c);
-};
 
 const isValidOptionalPhone = (phone: string) => {
   const digits = sanitizePhoneInput(phone);
@@ -239,13 +347,14 @@ function isCurriculumBoardCode(b?: string): boolean {
   return (CURRICULUM_BOARD_CODES as readonly string[]).includes(u);
 }
 
-function isAsliExclusiveBoardCode(b?: string): boolean {
-  return String(b || "").toUpperCase().trim() === "ASLI_EXCLUSIVE_SCHOOLS";
+function isVishwamEduBoardCode(b?: string): boolean {
+  const code = String(b || "").toUpperCase().trim();
+  return code === "VISHWAM_EDU" || code === "ASLI_EXCLUSIVE_SCHOOLS";
 }
 
-/** Curriculum dropdown value only — never the Asli Exclusive hub code. */
+/** Curriculum dropdown value only — never the Vishwam Edu hub board code. */
 function normalizeCurriculumSelection(b?: string): string {
-  if (isAsliExclusiveBoardCode(b) || !isCurriculumBoardCode(b)) {
+  if (isVishwamEduBoardCode(b) || !isCurriculumBoardCode(b)) {
     return "CBSE";
   }
   return String(b).toUpperCase().trim();
@@ -264,18 +373,53 @@ function curriculumDisplayLabel(code?: string): string {
   return labels[u] || code || "";
 }
 
-export default function AdminManagement() {
+export default function AdminManagement({
+  initialEditSchoolId = null,
+  initialAddOpen = false,
+  editOnly = false,
+  onEmbedComplete,
+}: {
+  initialEditSchoolId?: string | null;
+  /** When true, open the add-school dialog once data has loaded (desktop embed). */
+  initialAddOpen?: boolean;
+  /** When true, hide the school list and only show the edit/create dialogs. */
+  editOnly?: boolean;
+  /** Desktop embed: return to school list after save instead of navigating away. */
+  onEmbedComplete?: () => void;
+}) {
   const [, setLocation] = useLocation();
   const [admins, setAdmins] = useState<Admin[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isAddingAdmin, setIsAddingAdmin] = useState(false);
   const addAdminSubmitLock = useRef(false);
-  const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
+  const embedEditOpenedRef = useRef(false);
+  const [isAddDialogOpen, setIsAddDialogOpen] = useState(initialAddOpen);
+  const [isBulkDialogOpen, setIsBulkDialogOpen] = useState(false);
+  const [bulkCsvFile, setBulkCsvFile] = useState<File | null>(null);
+  const [isBulkUploading, setIsBulkUploading] = useState(false);
+  const bulkCsvInputRef = useRef<HTMLInputElement>(null);
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false);
   const [editingAdmin, setEditingAdmin] = useState<Admin | null>(null);
   const [isUpdatingAdmin, setIsUpdatingAdmin] = useState(false);
   const [isDeletingAdmin, setIsDeletingAdmin] = useState(false);
+  const [resettingQuotaSchoolId, setResettingQuotaSchoolId] = useState<string | null>(null);
+  const [abacusWorkspaceAdmin, setAbacusWorkspaceAdmin] = useState<Admin | null>(null);
+  const [catalogProducts, setCatalogProducts] = useState<Product[]>([]);
+  const [abacusCatalog, setAbacusCatalog] = useState<AbacusCategory[]>([]);
+  const [newSchoolAbacusEnabled, setNewSchoolAbacusEnabled] = useState(false);
+  const [newSchoolAbacus, setNewSchoolAbacus] = useState({ category: "", level: "" });
+  const [editSchoolAbacus, setEditSchoolAbacus] = useState({ category: "", level: "" });
+  const [editSchoolAbacusEnabled, setEditSchoolAbacusEnabled] = useState(false);
+  // True while we're confirming this school's real Abacus link status against the
+  // dedicated Abacus record. Saving before this resolves must not be allowed to
+  // treat a stale/default "off" guess as the admin's real intent — that's what was
+  // silently deleting Abacus access on unrelated edits.
+  const [editAbacusStatusLoading, setEditAbacusStatusLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const abacusCatalogProduct = useMemo(
+    () => catalogProducts.find(isAbacusCatalogProduct),
+    [catalogProducts],
+  );
   const DEFAULT_CURRICULUM_BOARD = "CBSE";
 
   const emptySchoolDetails = (): SchoolDetailsForm => ({
@@ -291,17 +435,19 @@ export default function AdminManagement() {
     schoolType: ''
   });
 
-  const [catalogProducts, setCatalogProducts] = useState<Product[]>([]);
+  const [newAdminCustomDistrict, setNewAdminCustomDistrict] = useState("");
+  const [editAdminCustomDistrict, setEditAdminCustomDistrict] = useState("");
   const [newProductAssignments, setNewProductAssignments] = useState<ProductAssignmentRow[]>([
     newProductAssignmentRow(),
   ]);
   const [newAdmin, setNewAdmin] = useState({
     name: '',
+    username: '',
     email: '',
     password: '',
     primaryProductCode: '',
     productCodes: [] as string[],
-    isAsliPrepExclusive: false,
+    isVishwamEduExclusive: false,
     state: '',
     schoolName: '',
     schoolCode: '',
@@ -335,10 +481,11 @@ export default function AdminManagement() {
   ]);
   const [editAdmin, setEditAdmin] = useState({
     name: '',
+    username: '',
     email: '',
     primaryProductCode: '',
     productCodes: [] as string[],
-    isAsliPrepExclusive: false,
+    isVishwamEduExclusive: false,
     state: '',
     schoolName: '',
     schoolCode: '',
@@ -365,6 +512,8 @@ export default function AdminManagement() {
     );
     return {
       ...admin,
+      id: String(admin.id || admin._id || ""),
+      schoolId: admin.schoolId ? String(admin.schoolId) : admin.schoolId,
       productAssignments,
       permissions: Array.isArray(admin.permissions) ? admin.permissions : [],
       state: admin?.state || sd?.state || admin?.place || '',
@@ -389,11 +538,12 @@ export default function AdminManagement() {
   ) => {
     setNewAdmin({
       name: '',
+      username: '',
       email: '',
       password: '',
       primaryProductCode: '',
       productCodes: [],
-      isAsliPrepExclusive: false,
+      isVishwamEduExclusive: false,
       state: '',
       schoolName: '',
       schoolCode: '',
@@ -407,21 +557,37 @@ export default function AdminManagement() {
       accessMode: "unlimited",
       limitedFeatures: [...SCHOOL_PORTAL_FEATURE_IDS],
     });
-    setNewProductAssignments([
-      newProductAssignmentRow(
-        catalogProducts[0]?.code || "",
-        catalogProducts[0],
-      ),
-    ]);
+    setNewProductAssignments(() => {
+      const product = defaultNonAbacusProduct(catalogProducts);
+      return product ? [newProductAssignmentRow(product.code, product)] : [newProductAssignmentRow()];
+    });
+    setNewAdminCustomDistrict("");
+    setNewSchoolAbacusEnabled(false);
+    setNewSchoolAbacus({ category: "", level: "" });
     setShowNewAdminPassword(false);
     setIsAddDialogOpen(false);
     toast({
       title: "Success",
       description,
     });
-    if (newSchoolAdminId) {
+    if (editOnly) {
+      onEmbedComplete?.();
+    } else if (newSchoolAdminId) {
       setLocation(`/super-admin/schools/${newSchoolAdminId}`);
     }
+  };
+
+  const completeEditEmbedSuccess = (description = "School updated successfully") => {
+    setIsEditDialogOpen(false);
+    setEditingAdmin(null);
+    resetEditPasswordUi();
+    setEditSchoolAbacusEnabled(false);
+    setEditSchoolAbacus({ category: "", level: "" });
+    toast({
+      title: "Success",
+      description,
+    });
+    onEmbedComplete?.();
   };
 
   const refreshAdminsFromApi = async (token: string) => {
@@ -446,6 +612,43 @@ export default function AdminManagement() {
     return admins;
   };
 
+  const handleBulkCsvUpload = async () => {
+    if (!bulkCsvFile) {
+      toast({
+        title: "No file selected",
+        description: "Choose a CSV or Excel file to upload.",
+        variant: "destructive",
+      });
+      return;
+    }
+    setIsBulkUploading(true);
+    try {
+      const result = await uploadSchoolsCsv(bulkCsvFile);
+      if (!result.ok) {
+        throw new Error(result.message || "Upload failed");
+      }
+      const token = localStorage.getItem("authToken");
+      if (token) await refreshAdminsFromApi(token);
+      const errCount = result.data?.errors?.length || 0;
+      toast({
+        title: "Bulk import complete",
+        description: `Created ${result.data?.created ?? 0} of ${result.data?.totalRows ?? 0} school(s)${errCount ? ` · ${errCount} row error(s)` : ""}.`,
+        variant: errCount && !result.data?.created ? "destructive" : "default",
+      });
+      setBulkCsvFile(null);
+      if (bulkCsvInputRef.current) bulkCsvInputRef.current.value = "";
+      if (!errCount || (result.data?.created ?? 0) > 0) setIsBulkDialogOpen(false);
+    } catch (err) {
+      toast({
+        title: "Bulk import failed",
+        description: err instanceof Error ? err.message : "Upload failed",
+        variant: "destructive",
+      });
+    } finally {
+      setIsBulkUploading(false);
+    }
+  };
+
   /**
    * Curriculum the school aligns to. VISWAM Prep vs normal usage is the toggle below (not a board value).
    */
@@ -465,7 +668,7 @@ export default function AdminManagement() {
 
   /** Curriculum boards for the dropdown (VISWAM Exclusive Schools is not a curriculum option). */
   const curriculumBoardOptions = boardOptions.filter(
-    (o) => !isAsliExclusiveBoardCode(o.value)
+    (o) => !isVishwamEduBoardCode(o.value)
   );
 
   const mediumOptions = [
@@ -620,53 +823,120 @@ export default function AdminManagement() {
     };
 
     fetchAdmins();
-    fetchProducts().then(setCatalogProducts);
+    fetchProducts({ includeInactive: true }).then(setCatalogProducts);
+    fetchAbacusCatalog().then(setAbacusCatalog).catch(() => setAbacusCatalog([]));
   }, []);
+
+  const addFormHasAbacus = useMemo(
+    () =>
+      newSchoolAbacusEnabled ||
+      productAssignmentRowsIncludeAbacus(newProductAssignments, catalogProducts),
+    [newSchoolAbacusEnabled, newProductAssignments, catalogProducts],
+  );
+
+  const editFormHasAbacus = useMemo(
+    () =>
+      editSchoolAbacusEnabled ||
+      productAssignmentRowsIncludeAbacus(editProductAssignments, catalogProducts),
+    [editSchoolAbacusEnabled, editProductAssignments, catalogProducts],
+  );
+
+  const resolveEditProductRows = () => {
+    const totalStrength = editAdmin.schoolDetails.totalStrength?.trim() || "";
+    return prepareAssignmentRowsForSave(
+      editProductAssignments,
+      catalogProducts,
+      totalStrength,
+    );
+  };
+
+  const resolveNewProductRows = () => {
+    const totalStrength = newAdmin.schoolDetails.totalStrength?.trim() || "";
+    return prepareAssignmentRowsForSave(
+      newProductAssignments,
+      catalogProducts,
+      totalStrength,
+    );
+  };
 
   const handleAddAdmin = async () => {
     if (isAddingAdmin || addAdminSubmitLock.current) return;
 
     const sd = newAdmin.schoolDetails;
-    const validAssignments = newProductAssignments.filter((r) =>
+    const resolvedDistrict = resolveDistrictValue(sd.district, newAdminCustomDistrict);
+    const rowsWithDefaults = resolveNewProductRows();
+    const validAssignments = rowsWithDefaults.filter((r) =>
       isAssignmentRowValid(r, catalogProducts),
     );
-    if (
-      !newAdmin.name ||
-      !newAdmin.email ||
-      !newAdmin.password ||
-      !validAssignments.length ||
-      !newAdmin.state ||
-      !newAdmin.schoolName ||
-      !isValidSchoolCodeInput(newAdmin.schoolCode) ||
-      !sd.city?.trim() ||
-      !sd.district?.trim()
-    ) {
+    const hasAbacusRows = productAssignmentRowsIncludeAbacus(validAssignments, catalogProducts);
+    const abacusActive = addFormHasAbacus;
+    let productAssignments: ProductAssignmentApi[] = validAssignments
+      .map(assignmentToApiPayload)
+      .filter((r): r is NonNullable<ReturnType<typeof assignmentToApiPayload>> => !!r);
+
+    const coreIssue = validateSchoolCoreFields({
+      name: newAdmin.name,
+      username: newAdmin.username,
+      password: newAdmin.password,
+      schoolName: newAdmin.schoolName,
+      schoolCode: newAdmin.schoolCode,
+      state: newAdmin.state,
+      city: sd.city,
+      district: resolvedDistrict,
+      zone: sd.area,
+      requirePassword: true,
+    });
+    if (coreIssue) {
+      if (editOnly) scrollSchoolFormSection(coreIssue.section);
       toast({
         title: "Error",
-        description:
-          "Fill administrator details, school name, school code (2+ letters/numbers), state, city, district, and at least one product with max students and subjects per class.",
+        description: coreIssue.message,
         variant: "destructive",
       });
       return;
     }
 
-    const { productCodes, primaryProductCode } = deriveProductsFromAssignments(validAssignments);
-
-    // Check if admin with this email already exists
-    const existingAdmin = admins?.find(admin => 
-      admin?.email?.toLowerCase() === newAdmin.email.toLowerCase()
-    );
-    
-    if (existingAdmin) {
+    if (!abacusActive && !productAssignments.length) {
+      if (editOnly) scrollSchoolFormSection("products");
       toast({
-        title: "Admin Already Exists",
-        description: "A school with this email already exists. Please use a different email.",
+        title: "Error",
+        description: editOnly
+          ? "Select at least one product (IIT, EEL, or Abacus), or enable Abacus portal."
+          : "Add at least one product (IIT, EEL, or Abacus), or enable Abacus portal.",
         variant: "destructive",
       });
       return;
+    }
+
+    setNewProductAssignments(rowsWithDefaults);
+    let { productCodes, primaryProductCode } = deriveProductsFromAssignments(validAssignments);
+
+    if (abacusActive && !hasAbacusRows) {
+      const defaultStrength =
+        productAssignments[0]?.maxStrength ||
+        Number(newAdmin.schoolDetails.totalStrength) ||
+        40;
+      const abacusAssignment = buildAbacusProductAssignment(catalogProducts, defaultStrength);
+      productAssignments = [
+        ...productAssignments.filter((a) => !/abacus/i.test(a.productCode)),
+        abacusAssignment,
+      ];
+      if (!productCodes.some((c) => /abacus/i.test(c))) {
+        productCodes = [...productCodes, abacusAssignment.productCode];
+      }
+      if (!primaryProductCode) {
+        primaryProductCode = productCodes[0] || abacusAssignment.productCode;
+      }
+    } else if (!abacusActive) {
+      ({ productCodes, primaryProductCode, productAssignments } = stripAbacusFromSchoolProducts(
+        productCodes,
+        primaryProductCode,
+        productAssignments,
+      ));
     }
 
     if (
+      !editOnly &&
       newAdmin.accessMode === "limited" &&
       resolvePortalPermissions("limited", newAdmin.limitedFeatures).length === 0
     ) {
@@ -687,6 +957,15 @@ export default function AdminManagement() {
       return;
     }
 
+    if (addFormHasAbacus && (!newSchoolAbacus.category || !newSchoolAbacus.level)) {
+      toast({
+        title: "Abacus level required",
+        description: "Select Abacus category and level for this school.",
+        variant: "destructive",
+      });
+      return;
+    }
+
     setIsAddingAdmin(true);
     addAdminSubmitLock.current = true;
     try {
@@ -694,15 +973,15 @@ export default function AdminManagement() {
       
       const payload = {
         name: newAdmin.name,
-        email: newAdmin.email,
+        username: newAdmin.username.trim(),
         password: newAdmin.password,
         primaryProductCode,
         productCodes,
-        productAssignments: validAssignments
-          .map(assignmentToApiPayload)
-          .filter((r): r is NonNullable<ReturnType<typeof assignmentToApiPayload>> => !!r),
-        isAsliPrepExclusive: newAdmin.isAsliPrepExclusive,
+        productAssignments,
+        isVishwamEduExclusive: newAdmin.isVishwamEduExclusive,
         state: newAdmin.state,
+        city: sd.city?.trim() || "",
+        district: resolvedDistrict,
         schoolName: newAdmin.schoolName,
         schoolCode: sanitizeSchoolCodeInput(newAdmin.schoolCode),
         schoolLogo: newAdmin.schoolLogo,
@@ -712,9 +991,13 @@ export default function AdminManagement() {
         secondaryContactPhone: sanitizePhoneInput(newAdmin.secondaryContactPhone),
         pin: newAdmin.pin?.trim() || '',
         permissions: resolvePortalPermissions(newAdmin.accessMode, newAdmin.limitedFeatures),
+        isActive: true,
+        status: "active",
         schoolDetails: {
           ...sd,
-          state: newAdmin.state
+          district: resolvedDistrict,
+          state: newAdmin.state,
+          totalStrength: sd.totalStrength?.trim() || "",
         }
       };
       
@@ -738,18 +1021,43 @@ export default function AdminManagement() {
         if (token) {
           await refreshAdminsFromApi(token);
         }
+        if (addFormHasAbacus && newSchoolAdminId) {
+          try {
+            await upsertAbacusSchoolForLmsAdmin(newSchoolAdminId, {
+              category: newSchoolAbacus.category,
+              level: newSchoolAbacus.level,
+            });
+          } catch (abacusErr) {
+            toast({
+              title: "School created — Abacus setup failed",
+              description:
+                abacusErr instanceof Error
+                  ? abacusErr.message
+                  : "Open Manage school → Abacus to finish setup.",
+              variant: "destructive",
+            });
+          }
+        }
         completeAddAdminSuccess(newSchoolAdminId);
       } else {
         console.log('API Error Response:', createdJson);
         const errorMessage = createdJson.message || 'Failed to add school';
+        const duplicateField = String(createdJson.duplicateField || '').toLowerCase();
         const duplicateCode =
-          /school code/i.test(errorMessage) &&
-          (/already used/i.test(errorMessage) || /already exists/i.test(errorMessage));
+          duplicateField === 'schoolcode' ||
+          (/school code/i.test(errorMessage) &&
+            (/already used/i.test(errorMessage) || /already exists/i.test(errorMessage)));
+        const duplicateUsername =
+          duplicateField === 'username' ||
+          (/username/i.test(errorMessage) && /already/i.test(errorMessage));
+        const duplicateReg =
+          duplicateField === 'registrationnumber' ||
+          (/registration number/i.test(errorMessage) && /already/i.test(errorMessage));
 
-        if (duplicateCode && token) {
+        if ((duplicateCode || duplicateUsername || duplicateReg) && token) {
           const refreshed = await refreshAdminsFromApi(token);
           const created = refreshed.find(
-            (a) => a?.email?.trim().toLowerCase() === newAdmin.email.trim().toLowerCase(),
+            (a: Admin) => a?.username?.trim().toLowerCase() === newAdmin.username.trim().toLowerCase(),
           );
           if (created?.id) {
             completeAddAdminSuccess(
@@ -760,7 +1068,20 @@ export default function AdminManagement() {
           }
         }
 
-        throw new Error(errorMessage);
+        const friendlyMessage =
+          duplicateField === 'username' || duplicateUsername
+            ? createdJson.duplicateValue
+              ? `Username "${createdJson.duplicateValue}" is already in use. Choose a different admin username.`
+              : 'This admin username is already in use. Choose a different username.'
+            : duplicateField === 'schoolcode' || duplicateCode
+              ? createdJson.duplicateValue
+                ? `School code "${createdJson.duplicateValue}" is already in use. Pick a different school code.`
+                : 'This school code is already in use. Pick a different school code.'
+              : duplicateField === 'registrationnumber' || duplicateReg
+                ? 'Could not save school — server registration index conflict. Retry once; if it persists, update the API server.'
+              : errorMessage;
+
+        throw new Error(friendlyMessage);
       }
     } catch (error) {
       console.error('Error adding admin:', error);
@@ -852,35 +1173,116 @@ export default function AdminManagement() {
       sd,
       catalogProducts,
     );
-    setEditProductAssignments(assignmentRows);
+    setEditProductAssignments(
+      assignmentRows.length ? assignmentRows : [newProductAssignmentRow()],
+    );
     const exclusive =
-      admin.isAsliPrepExclusive === true ||
-      String(admin.board || "").toUpperCase() === "ASLI_EXCLUSIVE_SCHOOLS" ||
+      admin.isVishwamEduExclusive === true ||
+      isVishwamEduBoardCode(admin.board) ||
       primary === "VISWAM_PREP";
+    const split = splitDistrictForEdit(
+      normalizeStateValue(admin.state || admin.place || sd.state),
+      sd.district || '',
+    );
+    setEditAdminCustomDistrict(split.customDistrict);
+    const loadedSchoolCode =
+      admin.schoolCode && isValidSchoolCodeInput(admin.schoolCode)
+        ? admin.schoolCode
+        : suggestSchoolCodeFromName(admin.schoolName || '');
     setEditAdmin({
       name: admin.name || '',
+      username: admin.username || '',
       email: admin.email || '',
       primaryProductCode: primary,
       productCodes: codes,
-      isAsliPrepExclusive: exclusive,
+      isVishwamEduExclusive: exclusive,
       state: normalizeStateValue(admin.state || admin.place || sd.state),
       schoolName: admin.schoolName || '',
-      schoolCode: admin.schoolCode || '',
+      schoolCode: loadedSchoolCode,
       schoolLogo: admin.schoolLogo || '',
       phone: sanitizePhoneInput(admin.phone || ''),
       pin: admin.pin || '',
       contactPerson: admin.contactPerson || '',
       secondaryContactPerson: admin.secondaryContactPerson || '',
       secondaryContactPhone: sanitizePhoneInput(admin.secondaryContactPhone || ''),
-      schoolDetails: { ...emptySchoolDetails(), ...sd },
-      isActive: admin.status === 'active' || admin.status === 'Active',
+      schoolDetails: { ...emptySchoolDetails(), ...sd, district: split.district },
+      isActive: admin.isActive !== false && admin.status !== "inactive",
       accessMode: unlimited ? "unlimited" : "limited",
       limitedFeatures: unlimited
         ? [...SCHOOL_PORTAL_FEATURE_IDS]
         : SCHOOL_PORTAL_FEATURE_IDS.filter((f) => perms.includes(f)),
     });
     setIsEditDialogOpen(true);
+    const hasAbacusProduct = schoolHasAbacusProduct(admin);
+    setEditSchoolAbacusEnabled(hasAbacusProduct);
+    setEditAbacusStatusLoading(false);
+    if (admin.id) {
+      setEditAbacusStatusLoading(true);
+      fetchAbacusSchoolByLmsAdmin(admin.id)
+        .then((linked) => {
+          if (linked?.category) {
+            setEditSchoolAbacusEnabled(true);
+            setEditSchoolAbacus({
+              category: linked.category || "",
+              level: linked.level || "",
+            });
+          } else if (!hasAbacusProduct) {
+            setEditSchoolAbacusEnabled(false);
+            setEditSchoolAbacus({ category: "", level: "" });
+          }
+        })
+        .catch(() => {
+          if (!hasAbacusProduct) {
+            setEditSchoolAbacusEnabled(false);
+            setEditSchoolAbacus({ category: "", level: "" });
+          }
+        })
+        .finally(() => setEditAbacusStatusLoading(false));
+    }
   };
+
+  useEffect(() => {
+    if (initialAddOpen && !isLoading) {
+      setIsAddDialogOpen(true);
+    }
+  }, [initialAddOpen, isLoading]);
+
+  useEffect(() => {
+    if (!isAddDialogOpen || !catalogProducts.length || newSchoolAbacusEnabled) return;
+    setNewProductAssignments((rows) => {
+      const current = rows[0];
+      if (current?.productCode?.trim() && current.classSlots.length) return rows;
+      const product = defaultNonAbacusProduct(catalogProducts);
+      return product ? [newProductAssignmentRow(product.code, product)] : [newProductAssignmentRow()];
+    });
+  }, [isAddDialogOpen, catalogProducts, newSchoolAbacusEnabled]);
+
+  useEffect(() => {
+    if (!initialEditSchoolId || embedEditOpenedRef.current) return;
+    if (isLoading) return;
+    if (!admins.length) {
+      toast({
+        title: "Could not open school editor",
+        description: "Reload the school list and try again.",
+        variant: "destructive",
+      });
+      onEmbedComplete?.();
+      return;
+    }
+    const admin = admins.find((a) => a.id === initialEditSchoolId);
+    if (admin) {
+      embedEditOpenedRef.current = true;
+      handleEditClick(admin);
+    } else {
+      toast({
+        title: "Could not open school editor",
+        description: "Reload the school list and try again.",
+        variant: "destructive",
+      });
+      onEmbedComplete?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- open once when list loads
+  }, [initialEditSchoolId, isLoading, admins]);
 
   const handleUpdateAdmin = async () => {
     if (isUpdatingAdmin) return;
@@ -894,19 +1296,207 @@ export default function AdminManagement() {
       return;
     }
 
+    if (editAbacusStatusLoading) {
+      toast({
+        title: "Still checking Abacus status",
+        description: "Confirming this school's Abacus setup — try Save again in a moment.",
+        variant: "destructive",
+      });
+      return;
+    }
+
     const esd = editAdmin.schoolDetails;
+    const resolvedEditDistrict = resolveDistrictValue(esd.district, editAdminCustomDistrict);
+
+    if (editOnly) {
+      const rowsWithDefaults = resolveEditProductRows();
+      const validAssignments = rowsWithDefaults.filter((r) =>
+        isAssignmentRowValid(r, catalogProducts),
+      );
+      const hasAbacusRows = productAssignmentRowsIncludeAbacus(validAssignments, catalogProducts);
+      const abacusActive = editFormHasAbacus;
+      let productAssignments: ProductAssignmentApi[] = validAssignments
+        .map(assignmentToApiPayload)
+        .filter((r): r is NonNullable<ReturnType<typeof assignmentToApiPayload>> => !!r);
+
+      const coreIssue = validateSchoolCoreFields({
+        name: editAdmin.name,
+        username: editAdmin.username,
+        schoolName: editAdmin.schoolName,
+        schoolCode: editAdmin.schoolCode,
+        state: editAdmin.state,
+        city: esd.city,
+        district: resolvedEditDistrict,
+        zone: esd.area,
+      });
+      if (coreIssue) {
+        if (editOnly) scrollSchoolFormSection(coreIssue.section);
+        toast({
+          title: "Error",
+          description: coreIssue.message,
+          variant: "destructive",
+        });
+        return;
+      }
+
+      if (!abacusActive && !productAssignments.length) {
+        scrollSchoolFormSection("products");
+        toast({
+          title: "Error",
+          description:
+            "Select at least one product (IIT, EEL, or Abacus), or enable Abacus portal.",
+          variant: "destructive",
+        });
+        return;
+      }
+
+      if (!isValidOptionalPhone(editAdmin.phone) || !isValidOptionalPhone(editAdmin.secondaryContactPhone)) {
+        toast({
+          title: "Invalid phone number",
+          description: "Primary and secondary contact numbers must be exactly 10 digits (or leave empty).",
+          variant: "destructive",
+        });
+        return;
+      }
+
+      if (editFormHasAbacus && (!editSchoolAbacus.category || !editSchoolAbacus.level)) {
+        toast({
+          title: "Abacus level required",
+          description: "Select Abacus category and level for this school.",
+          variant: "destructive",
+        });
+        return;
+      }
+
+      setEditProductAssignments(rowsWithDefaults);
+      let { productCodes, primaryProductCode } = deriveProductsFromAssignments(validAssignments);
+
+      if (abacusActive && !hasAbacusRows) {
+        const defaultStrength =
+          productAssignments[0]?.maxStrength ||
+          Number(editAdmin.schoolDetails.totalStrength) ||
+          40;
+        const abacusAssignment = buildAbacusProductAssignment(catalogProducts, defaultStrength);
+        productAssignments = [
+          ...productAssignments.filter((a) => !/abacus/i.test(a.productCode)),
+          abacusAssignment,
+        ];
+        if (!productCodes.some((c) => /abacus/i.test(c))) {
+          productCodes = [...productCodes, abacusAssignment.productCode];
+        }
+        if (!primaryProductCode) {
+          primaryProductCode = productCodes[0] || abacusAssignment.productCode;
+        }
+      } else if (!abacusActive) {
+        ({ productCodes, primaryProductCode, productAssignments } = stripAbacusFromSchoolProducts(
+          productCodes,
+          primaryProductCode,
+          productAssignments,
+        ));
+      }
+
+      setIsUpdatingAdmin(true);
+      try {
+        const token = localStorage.getItem("authToken");
+        const response = await fetch(`${API_BASE_URL}/api/super-admin/admins/${editingAdmin.id}`, {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: editAdmin.name,
+            username: editAdmin.username.trim(),
+            primaryProductCode,
+            productCodes,
+            productAssignments,
+            isVishwamEduExclusive: editAdmin.isVishwamEduExclusive,
+            state: editAdmin.state,
+            city: esd.city?.trim() || "",
+            district: resolvedEditDistrict,
+            schoolName: editAdmin.schoolName,
+            schoolCode: sanitizeSchoolCodeInput(editAdmin.schoolCode),
+            contactPerson: editAdmin.contactPerson?.trim() || "",
+            phone: sanitizePhoneInput(editAdmin.phone),
+            secondaryContactPerson: editAdmin.secondaryContactPerson?.trim() || "",
+            secondaryContactPhone: sanitizePhoneInput(editAdmin.secondaryContactPhone),
+            pin: editAdmin.pin?.trim() || "",
+            isActive: editAdmin.isActive,
+            status: editAdmin.isActive ? "active" : "inactive",
+            schoolDetails: {
+              ...esd,
+              district: resolvedEditDistrict,
+              state: editAdmin.state,
+              totalStrength: esd.totalStrength?.trim() || "",
+            },
+            ...(editNewPassword.trim() ? { password: editNewPassword.trim() } : {}),
+          }),
+        });
+
+        if (!response.ok) {
+          const errorText = await response.text();
+          let errorData;
+          try {
+            errorData = JSON.parse(errorText);
+          } catch {
+            errorData = { message: errorText || `Server error: ${response.status}` };
+          }
+          throw new Error(errorData.message || "Failed to update school");
+        }
+
+        if (!editSchoolAbacusEnabled && editingAdmin.id) {
+          try {
+            const linked = await fetchAbacusSchoolByLmsAdmin(editingAdmin.id);
+            if (linked?.id) await deleteAbacusSchool(linked.id);
+          } catch {
+            /* backend revoke on product update is authoritative */
+          }
+        } else if (editFormHasAbacus && editingAdmin.id) {
+          try {
+            await upsertAbacusSchoolForLmsAdmin(editingAdmin.id, {
+              category: editSchoolAbacus.category,
+              level: editSchoolAbacus.level,
+            });
+          } catch (abacusErr) {
+            toast({
+              title: "School saved — Abacus setup failed",
+              description:
+                abacusErr instanceof Error
+                  ? abacusErr.message
+                  : "Open the Abacus button on this school to finish setup.",
+              variant: "destructive",
+            });
+            completeEditEmbedSuccess("School updated — finish Abacus setup from the school menu.");
+            return;
+          }
+        }
+
+        completeEditEmbedSuccess();
+      } catch (error) {
+        console.error("Error updating admin:", error);
+        toast({
+          title: "Error",
+          description: error instanceof Error ? error.message : "Failed to update school",
+          variant: "destructive",
+        });
+      } finally {
+        setIsUpdatingAdmin(false);
+      }
+      return;
+    }
+
     const validEditAssignments = editProductAssignments.filter((r) =>
       isAssignmentRowValid(r, catalogProducts),
     );
     if (
       !editAdmin.name ||
-      !editAdmin.email ||
+      !editAdmin.username ||
       !validEditAssignments.length ||
       !editAdmin.state ||
       !editAdmin.schoolName ||
       !isValidSchoolCodeInput(editAdmin.schoolCode) ||
       !esd.city?.trim() ||
-      !esd.district?.trim()
+      !resolvedEditDistrict
     ) {
       toast({
         title: "Error",
@@ -919,6 +1509,43 @@ export default function AdminManagement() {
 
     const { productCodes: editCodes, primaryProductCode: editPrimary } =
       deriveProductsFromAssignments(validEditAssignments);
+
+    let editCodesFinal = editCodes;
+    let editPrimaryFinal = editPrimary;
+    let editAssignmentsFinal = validEditAssignments
+      .map(assignmentToApiPayload)
+      .filter((r): r is NonNullable<ReturnType<typeof assignmentToApiPayload>> => !!r);
+
+    const editHasAbacusRows = productAssignmentRowsIncludeAbacus(
+      validEditAssignments,
+      catalogProducts,
+    );
+    if (editFormHasAbacus && !editHasAbacusRows) {
+      const defaultStrength =
+        editAssignmentsFinal[0]?.maxStrength ||
+        Number(editAdmin.schoolDetails.totalStrength) ||
+        40;
+      const abacusAssignment = buildAbacusProductAssignment(catalogProducts, defaultStrength);
+      editAssignmentsFinal = [
+        ...editAssignmentsFinal.filter((a) => !/abacus/i.test(a.productCode)),
+        abacusAssignment,
+      ];
+      if (!editCodesFinal.some((c) => /abacus/i.test(c))) {
+        editCodesFinal = [...editCodesFinal, abacusAssignment.productCode];
+      }
+      if (!editPrimaryFinal) {
+        editPrimaryFinal = editCodesFinal[0] || abacusAssignment.productCode;
+      }
+    } else if (!editFormHasAbacus) {
+      const stripped = stripAbacusFromSchoolProducts(
+        editCodesFinal,
+        editPrimaryFinal,
+        editAssignmentsFinal,
+      );
+      editCodesFinal = stripped.productCodes;
+      editPrimaryFinal = stripped.primaryProductCode;
+      editAssignmentsFinal = stripped.productAssignments;
+    }
 
     if (
       editAdmin.accessMode === "limited" &&
@@ -941,6 +1568,15 @@ export default function AdminManagement() {
       return;
     }
 
+    if (editFormHasAbacus && (!editSchoolAbacus.category || !editSchoolAbacus.level)) {
+      toast({
+        title: "Abacus level required",
+        description: "Select Abacus category and level for this school.",
+        variant: "destructive",
+      });
+      return;
+    }
+
     setIsUpdatingAdmin(true);
     try {
       const token = localStorage.getItem('authToken');
@@ -952,13 +1588,11 @@ export default function AdminManagement() {
         },
         body: JSON.stringify({
           name: editAdmin.name,
-          email: editAdmin.email,
-          primaryProductCode: editPrimary,
-          productCodes: editCodes,
-          productAssignments: validEditAssignments
-            .map(assignmentToApiPayload)
-            .filter((r): r is NonNullable<ReturnType<typeof assignmentToApiPayload>> => !!r),
-          isAsliPrepExclusive: editAdmin.isAsliPrepExclusive,
+          username: editAdmin.username,
+          primaryProductCode: editPrimaryFinal,
+          productCodes: editCodesFinal,
+          productAssignments: editAssignmentsFinal,
+          isVishwamEduExclusive: editAdmin.isVishwamEduExclusive,
           state: editAdmin.state,
           schoolName: editAdmin.schoolName,
           schoolCode: sanitizeSchoolCodeInput(editAdmin.schoolCode),
@@ -970,6 +1604,7 @@ export default function AdminManagement() {
           pin: editAdmin.pin?.trim() || '',
           schoolDetails: {
             ...esd,
+            district: resolvedEditDistrict,
             state: editAdmin.state
           },
           isActive: editAdmin.isActive,
@@ -980,6 +1615,31 @@ export default function AdminManagement() {
       if (response.ok) {
         const result = await response.json();
         console.log('Update admin success:', result);
+
+        if (editFormHasAbacus && editingAdmin.id) {
+          try {
+            await upsertAbacusSchoolForLmsAdmin(editingAdmin.id, {
+              category: editSchoolAbacus.category,
+              level: editSchoolAbacus.level,
+            });
+          } catch (abacusErr) {
+            toast({
+              title: "School saved — Abacus setup failed",
+              description:
+                abacusErr instanceof Error
+                  ? abacusErr.message
+                  : "Open the Abacus button on this school to finish setup.",
+              variant: "destructive",
+            });
+          }
+        } else if (editingAdmin.id) {
+          try {
+            const linked = await fetchAbacusSchoolByLmsAdmin(editingAdmin.id);
+            if (linked?.id) await deleteAbacusSchool(linked.id);
+          } catch {
+            /* backend revoke on product update is authoritative */
+          }
+        }
         
         // Refresh the admins list
         const fetchResponse = await fetch(`${API_BASE_URL}/api/super-admin/admins`, {
@@ -1004,10 +1664,11 @@ export default function AdminManagement() {
         // Reset edit form
         setEditAdmin({
           name: '',
+          username: '',
           email: '',
           primaryProductCode: 'VISWAM_PREP',
           productCodes: ['VISWAM_PREP'],
-          isAsliPrepExclusive: true,
+          isVishwamEduExclusive: true,
           state: '',
           schoolName: '',
           schoolCode: '',
@@ -1046,6 +1707,30 @@ export default function AdminManagement() {
       });
     } finally {
       setIsUpdatingAdmin(false);
+    }
+  };
+
+  const handleResetSchoolQuota = async (schoolId: string, schoolName?: string) => {
+    if (!schoolId || resettingQuotaSchoolId) return;
+    setResettingQuotaSchoolId(schoolId);
+    try {
+      const res = await resetSuperAdminSchoolOttQuota(schoolId);
+      if (res.ok) {
+        toast({
+          title: "OTT quota reset",
+          description: res.message || `Monthly download quota cleared for ${schoolName || "school"}.`,
+        });
+      } else {
+        throw new Error(res.message || "Reset failed");
+      }
+    } catch (error) {
+      toast({
+        title: "Reset failed",
+        description: error instanceof Error ? error.message : "Could not reset quota",
+        variant: "destructive",
+      });
+    } finally {
+      setResettingQuotaSchoolId(null);
     }
   };
 
@@ -1108,7 +1793,7 @@ export default function AdminManagement() {
         
         toast({
           title: "Success",
-          description: "School and all associated data deleted successfully. You can now add a new school with the same email.",
+          description: "School and all associated data deleted successfully. You can now add a new school with the same username.",
         });
         
         // Dispatch custom event to notify dashboard to refresh admin summary
@@ -1134,20 +1819,23 @@ export default function AdminManagement() {
       <div className="flex items-center justify-center h-64">
         <div className="text-center">
           <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary mx-auto mb-4"></div>
-          <p className="text-gray-600">Loading schools...</p>
+          <p className="text-gray-600">{editOnly ? "Opening school editor…" : "Loading schools..."}</p>
         </div>
       </div>
     );
   }
 
   return (
-    <SuperAdminInnerPage>
+    <SuperAdminInnerPage className={editOnly ? "space-y-0" : undefined}>
+      {!editOnly ? (
       <SuperAdminToolbar>
+        {!editOnly ? (
+        <>
         <div className="relative min-w-0 flex-1 max-w-lg">
           <SearchIcon className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           <Input
             type="text"
-            placeholder="Search schools, contacts, email, product…"
+            placeholder="Search schools, username, contact, product…"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className={cn(SA_INPUT, "pl-10")}
@@ -1160,33 +1848,138 @@ export default function AdminManagement() {
             </Button>
           ) : null}
         <Dialog
-          open={isAddDialogOpen}
+          open={isBulkDialogOpen}
           onOpenChange={(open) => {
-            setIsAddDialogOpen(open);
-            if (!open) setShowNewAdminPassword(false);
+            setIsBulkDialogOpen(open);
+            if (!open) {
+              setBulkCsvFile(null);
+              if (bulkCsvInputRef.current) bulkCsvInputRef.current.value = "";
+            }
           }}
         >
           <DialogTrigger asChild>
-            <Button className={SA_BTN_PRIMARY}>
-              <UserPlusIcon className="mr-2 h-4 w-4" />
-              Add school
+            <Button variant="outline" className={SA_BTN_OUTLINE}>
+              <Upload className="mr-2 h-4 w-4" />
+              Bulk CSV upload
             </Button>
           </DialogTrigger>
-          <DialogContent
-            className={SCHOOL_DIALOG_CONTENT_CLASS}
-            onOpenAutoFocus={(e) => e.preventDefault()}
-          >
+          <DialogContent className="max-w-lg">
+            <DialogHeader>
+              <DialogTitle>Bulk upload schools</DialogTitle>
+              <DialogDescription>
+                Download the template, fill one row per school, then upload the CSV or Excel file here.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-4">
+              <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50/80 p-4">
+                <div className="flex items-center gap-3">
+                  <FileSpreadsheet className="h-8 w-8 text-emerald-700" />
+                  <div>
+                    <p className="font-medium text-slate-900">CSV template</p>
+                    <p className="text-sm text-slate-600">Required columns with an example row</p>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className={SA_BTN_OUTLINE}
+                  onClick={downloadSchoolCsvTemplate}
+                >
+                  <Download className="mr-2 h-4 w-4" />
+                  Download
+                </Button>
+              </div>
+              <div>
+                <Label htmlFor="schools-csv-file" className="mb-2 block font-medium text-slate-700">
+                  Upload filled CSV / Excel
+                </Label>
+                <Input
+                  id="schools-csv-file"
+                  ref={bulkCsvInputRef}
+                  type="file"
+                  accept=".csv,.xlsx,.xls"
+                  onChange={(e) => setBulkCsvFile(e.target.files?.[0] ?? null)}
+                />
+                {bulkCsvFile ? (
+                  <p className="mt-2 text-sm font-medium text-[var(--brand-navy)]">{bulkCsvFile.name}</p>
+                ) : null}
+              </div>
+              {bulkCsvFile ? (
+                <div className="flex justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className={SA_BTN_OUTLINE}
+                    disabled={isBulkUploading}
+                    onClick={() => {
+                      setBulkCsvFile(null);
+                      if (bulkCsvInputRef.current) bulkCsvInputRef.current.value = "";
+                    }}
+                  >
+                    Clear
+                  </Button>
+                  <Button
+                    type="button"
+                    className={SA_BTN_PRIMARY}
+                    disabled={isBulkUploading}
+                    onClick={() => void handleBulkCsvUpload()}
+                  >
+                    {isBulkUploading ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        Uploading…
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="mr-2 h-4 w-4" />
+                        Upload schools
+                      </>
+                    )}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          </DialogContent>
+        </Dialog>
+        <Button className={SA_BTN_PRIMARY} type="button" onClick={() => setIsAddDialogOpen(true)}>
+          <UserPlusIcon className="mr-2 h-4 w-4" />
+          Add school
+        </Button>
+        </div>
+        </>
+        ) : null}
+      </SuperAdminToolbar>
+      ) : null}
+
+        <DialogShell
+          open={isAddDialogOpen}
+          inline={editOnly}
+          modal={!editOnly}
+          onOpenChange={(open) => {
+            setIsAddDialogOpen(open);
+            if (!open) {
+              setShowNewAdminPassword(false);
+              if (editOnly) onEmbedComplete?.();
+            }
+          }}
+          contentClassName={editOnly
+            ? "flex max-h-none w-full max-w-none flex-col gap-0 overflow-hidden rounded-2xl border-0 bg-white p-0 shadow-none"
+            : SCHOOL_DIALOG_CONTENT_CLASS}
+          contentProps={{ onOpenAutoFocus: (e) => e.preventDefault() }}
+        >
             <DialogHeader className="shrink-0 space-y-1 border-b px-4 sm:px-6 lg:px-8 py-4 text-left">
-              <DialogTitle>Add New School</DialogTitle>
+              <DialogTitle>{editOnly ? "New school" : "Add New School"}</DialogTitle>
+              {!editOnly ? (
               <DialogDescription>
                 Add administrator and school details. Fields spread across up to three columns on large screens.
               </DialogDescription>
+              ) : null}
             </DialogHeader>
             <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-y-contain px-4 sm:px-6 lg:px-8 py-5 pb-8 [-webkit-overflow-scrolling:touch]">
-              <p className="mb-3 text-xs sm:text-sm font-semibold text-gray-900">Administrator</p>
+              <p id="school-section-admin" className="mb-3 text-xs sm:text-sm font-semibold text-gray-900">Administrator</p>
               <div className={SCHOOL_FORM_GRID_CLASS}>
                 <div className="space-y-1.5">
-                  <Label htmlFor="name">Full Name *</Label>
+                  <Label htmlFor="name">{editOnly ? "Admin name *" : "Full Name *"}</Label>
                   <Input
                     id="name"
                     value={newAdmin.name}
@@ -1196,14 +1989,14 @@ export default function AdminManagement() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="email">Email *</Label>
+                  <Label htmlFor="username">Username (login) *</Label>
                   <Input
-                    id="email"
-                    type="email"
-                    value={newAdmin.email}
-                    onChange={(e) => setNewAdmin({ ...newAdmin, email: e.target.value })}
-                    placeholder="Administrator email"
-                    className={SCHOOL_FORM_FIELD_CLASS}
+                    id="username"
+                    value={newAdmin.username}
+                    onChange={(e) => setNewAdmin({ ...newAdmin, username: e.target.value })}
+                    placeholder="Enter username"
+                    className={cn(SCHOOL_FORM_FIELD_CLASS, "font-mono")}
+                    autoComplete="off"
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -1292,10 +2085,10 @@ export default function AdminManagement() {
                 </div>
               </div>
 
-              <p className="mb-3 mt-8 text-xs sm:text-sm font-semibold text-gray-900">School Information</p>
+              <p id="school-section-school" className="mb-3 mt-8 text-xs sm:text-sm font-semibold text-gray-900">School information</p>
               <div className={SCHOOL_FORM_GRID_CLASS}>
                 <div className="space-y-1.5 sm:col-span-2">
-                  <Label htmlFor="schoolName">School Name *</Label>
+                  <Label htmlFor="schoolName">School name *</Label>
                   <Input
                     id="schoolName"
                     value={newAdmin.schoolName}
@@ -1305,7 +2098,7 @@ export default function AdminManagement() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="schoolCode">School Code *</Label>
+                  <Label htmlFor="schoolCode">School code *</Label>
                   <Input
                     id="schoolCode"
                     value={newAdmin.schoolCode}
@@ -1319,12 +2112,48 @@ export default function AdminManagement() {
                     className={SCHOOL_FORM_FIELD_CLASS}
                     autoComplete="off"
                   />
-                  <p className="text-[10px] text-slate-500">
-                    Unique ID — letters, numbers, underscores (min. 2 characters).
-                  </p>
+                  {!editOnly ? (
+                    <p className="text-[10px] text-slate-500">
+                      Unique ID — letters, numbers, underscores (min. 2 characters).
+                    </p>
+                  ) : null}
                 </div>
+                <SchoolLocationFields
+                  idPrefix="add-"
+                  anchorId="school-section-location"
+                  fieldClass={SCHOOL_FORM_FIELD_CLASS}
+                  stateOptions={stateOptions}
+                  state={newAdmin.state}
+                  onStateChange={(value) =>
+                    setNewAdmin((prev) => ({
+                      ...prev,
+                      state: value,
+                      schoolDetails: { ...prev.schoolDetails, state: value },
+                    }))
+                  }
+                  district={newAdmin.schoolDetails.district}
+                  onDistrictChange={(value) =>
+                    setNewAdmin((prev) => ({
+                      ...prev,
+                      schoolDetails: { ...prev.schoolDetails, district: value },
+                    }))
+                  }
+                  customDistrict={newAdminCustomDistrict}
+                  onCustomDistrictChange={setNewAdminCustomDistrict}
+                  city={newAdmin.schoolDetails.city}
+                  onCityChange={(value) =>
+                    setNewAdmin((prev) => ({
+                      ...prev,
+                      schoolDetails: { ...prev.schoolDetails, city: value },
+                    }))
+                  }
+                />
+              </div>
+
+              <p className="mb-3 mt-8 text-xs sm:text-sm font-semibold text-gray-900">Address (optional)</p>
+              <div className={SCHOOL_FORM_GRID_CLASS}>
                 <div className="space-y-1.5">
-                  <Label htmlFor="doorNo">Door No</Label>
+                  <Label htmlFor="doorNo">Door / plot no.</Label>
                   <Input
                     id="doorNo"
                     value={newAdmin.schoolDetails.doorNo}
@@ -1354,7 +2183,7 @@ export default function AdminManagement() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="area">Area</Label>
+                  <Label htmlFor="area">Zone *</Label>
                   <Input
                     id="area"
                     value={newAdmin.schoolDetails.area}
@@ -1364,57 +2193,9 @@ export default function AdminManagement() {
                         schoolDetails: { ...newAdmin.schoolDetails, area: e.target.value }
                       })
                     }
-                    placeholder="Area / locality"
+                    placeholder="School zone, e.g. Kukatpally"
                     className={SCHOOL_FORM_FIELD_CLASS}
                   />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="city">City *</Label>
-                  <Input
-                    id="city"
-                    value={newAdmin.schoolDetails.city}
-                    onChange={(e) =>
-                      setNewAdmin({
-                        ...newAdmin,
-                        schoolDetails: { ...newAdmin.schoolDetails, city: e.target.value }
-                      })
-                    }
-                    placeholder="City"
-                    className={SCHOOL_FORM_FIELD_CLASS}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="district">District *</Label>
-                  <Input
-                    id="district"
-                    value={newAdmin.schoolDetails.district}
-                    onChange={(e) =>
-                      setNewAdmin({
-                        ...newAdmin,
-                        schoolDetails: { ...newAdmin.schoolDetails, district: e.target.value }
-                      })
-                    }
-                    placeholder="District"
-                    className={SCHOOL_FORM_FIELD_CLASS}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="state">State *</Label>
-                  <Select
-                    value={newAdmin.state}
-                    onValueChange={(value) => setNewAdmin({ ...newAdmin, state: value })}
-                  >
-                    <SelectTrigger id="state" className={SCHOOL_FORM_FIELD_CLASS}>
-                      <SelectValue placeholder="Select" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {stateOptions.map((state) => (
-                        <SelectItem key={state.value} value={state.value}>
-                          {state.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="pin">Pincode</Label>
@@ -1426,29 +2207,6 @@ export default function AdminManagement() {
                     className={SCHOOL_FORM_FIELD_CLASS}
                   />
                 </div>
-                {catalogProducts.length > 0 ? (
-                  <SchoolProductAssignmentEditor
-                    rows={newProductAssignments}
-                    onChange={(rows) => {
-                      setNewProductAssignments(rows);
-                      const { productCodes, primaryProductCode } =
-                        deriveProductsFromAssignments(rows);
-                      const p = catalogProducts.find((x) => x.code === primaryProductCode);
-                      setNewAdmin((prev) => ({
-                        ...prev,
-                        productCodes,
-                        primaryProductCode,
-                        isAsliPrepExclusive: !!p?.isPremium,
-                      }));
-                    }}
-                    catalogProducts={catalogProducts}
-                    fieldClass={SCHOOL_FORM_FIELD_CLASS}
-                  />
-                ) : (
-                  <p className="text-sm text-amber-700 sm:col-span-2">
-                    Add book products in the Product catalog before creating a school.
-                  </p>
-                )}
                 <div className="space-y-1.5">
                   <Label htmlFor="medium">Medium</Label>
                   <Select
@@ -1461,7 +2219,7 @@ export default function AdminManagement() {
                     }
                   >
                     <SelectTrigger id="medium" className={SCHOOL_FORM_FIELD_CLASS}>
-                      <SelectValue placeholder="Select" />
+                      <SelectValue placeholder="Select medium" />
                     </SelectTrigger>
                     <SelectContent>
                       {mediumOptions.map((m) => (
@@ -1473,7 +2231,7 @@ export default function AdminManagement() {
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="classesFrom">Classes From</Label>
+                  <Label htmlFor="classesFrom">Classes from</Label>
                   <Input
                     id="classesFrom"
                     value={newAdmin.schoolDetails.classesFrom}
@@ -1488,7 +2246,7 @@ export default function AdminManagement() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="classesTo">Classes To</Label>
+                  <Label htmlFor="classesTo">Classes to</Label>
                   <Input
                     id="classesTo"
                     value={newAdmin.schoolDetails.classesTo}
@@ -1503,7 +2261,7 @@ export default function AdminManagement() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="schoolType">School Type</Label>
+                  <Label htmlFor="schoolType">School type</Label>
                   <Select
                     value={newAdmin.schoolDetails.schoolType || undefined}
                     onValueChange={(value) =>
@@ -1514,7 +2272,7 @@ export default function AdminManagement() {
                     }
                   >
                     <SelectTrigger id="schoolType" className={SCHOOL_FORM_FIELD_CLASS}>
-                      <SelectValue placeholder="Select" />
+                      <SelectValue placeholder="Select school type" />
                     </SelectTrigger>
                     <SelectContent>
                       {schoolTypeOptions.map((t) => (
@@ -1525,7 +2283,129 @@ export default function AdminManagement() {
                     </SelectContent>
                   </Select>
                 </div>
-                <div className="space-y-1.5 md:col-span-2 lg:col-span-3">
+              </div>
+
+              <div className="mt-8 md:col-span-2 lg:col-span-3 rounded-xl border border-amber-200/80 bg-amber-50/60 p-4">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="space-y-1">
+                      <p className="text-sm font-semibold text-slate-900">Abacus portal</p>
+                      <p className="text-xs text-slate-600">
+                        Enable for Abacus schools, or pick <strong>Abacus</strong> from Products below.
+                        Teachers and students sign in with their LMS usernames.
+                      </p>
+                      {abacusCatalogProduct ? (
+                        <p className="text-xs text-amber-900">
+                          Catalog: <strong>{abacusCatalogProduct.name}</strong> ({abacusCatalogProduct.code})
+                        </p>
+                      ) : (
+                        <p className="text-xs text-amber-800">
+                          No Abacus product in catalog — create one in Products (name or code should include &quot;Abacus&quot;).
+                        </p>
+                      )}
+                    </div>
+                    <Switch
+                      checked={newSchoolAbacusEnabled}
+                      onCheckedChange={(checked) => {
+                        setNewSchoolAbacusEnabled(checked);
+                        if (checked) {
+                          setNewProductAssignments((rows) =>
+                            upsertAbacusAssignmentRow(rows, catalogProducts),
+                          );
+                        } else {
+                          const remaining = stripAbacusAssignmentRows(
+                            newProductAssignments,
+                            catalogProducts,
+                          );
+                          const product = defaultNonAbacusProduct(catalogProducts);
+                          setNewProductAssignments(
+                            remaining.length
+                              ? remaining
+                              : product
+                                ? [newProductAssignmentRow(product.code, product)]
+                                : [newProductAssignmentRow()],
+                          );
+                          setNewSchoolAbacus({ category: "", level: "" });
+                        }
+                      }}
+                      aria-label="Toggle Abacus portal"
+                    />
+                  </div>
+                  {addFormHasAbacus ? (
+                    <div className="mt-4">
+                      <AbacusCategoryLevelFields
+                        catalog={abacusCatalog}
+                        category={newSchoolAbacus.category}
+                        level={newSchoolAbacus.level}
+                        onCategoryChange={(value) =>
+                          setNewSchoolAbacus((prev) => ({ ...prev, category: value, level: "" }))
+                        }
+                        onLevelChange={(value) =>
+                          setNewSchoolAbacus((prev) => ({ ...prev, level: value }))
+                        }
+                        fieldClass={SCHOOL_FORM_FIELD_CLASS}
+                        levelLabel="Level (ceiling)"
+                      />
+                    </div>
+                  ) : null}
+                </div>
+
+                {catalogProducts.length > 0 ? (
+                  <div id="school-section-products" className="mt-8">
+                    <p className="mb-1 text-xs sm:text-sm font-semibold text-gray-900">
+                      {addFormHasAbacus && !productAssignmentRowsIncludeAbacus(newProductAssignments, catalogProducts)
+                        ? "Book products (optional)"
+                        : "Products & student strength *"}
+                    </p>
+                    {addFormHasAbacus &&
+                    !productAssignmentRowsIncludeAbacus(newProductAssignments, catalogProducts) ? (
+                      <p className="mb-3 text-xs text-slate-600">
+                        Abacus portal is enabled — add IIT / EEL only if this school also uses those books.
+                      </p>
+                    ) : (
+                      <p className="mb-3 text-xs text-slate-600">
+                        Choose IIT, EEL, Abacus, or any product from your catalog.
+                      </p>
+                    )}
+                    <SchoolProductAssignmentEditor
+                    rows={newProductAssignments}
+                    onChange={(rows) => {
+                      setNewProductAssignments(rows);
+                      const hasAbacus = productAssignmentRowsIncludeAbacus(rows, catalogProducts);
+                      if (hasAbacus) {
+                        setNewSchoolAbacusEnabled(true);
+                      } else if (newSchoolAbacusEnabled) {
+                        setNewSchoolAbacusEnabled(false);
+                        setNewSchoolAbacus({ category: "", level: "" });
+                      }
+                      const { productCodes, primaryProductCode } =
+                        deriveProductsFromAssignments(rows);
+                      const p = catalogProducts.find((x) => x.code === primaryProductCode);
+                      setNewAdmin((prev) => ({
+                        ...prev,
+                        productCodes,
+                        primaryProductCode,
+                        isVishwamEduExclusive: !!p?.isPremium,
+                      }));
+                    }}
+                    catalogProducts={catalogProducts}
+                    fieldClass={SCHOOL_FORM_FIELD_CLASS}
+                    defaultMaxStrength={newAdmin.schoolDetails.totalStrength}
+                    onDefaultMaxStrengthChange={(value) =>
+                      setNewAdmin((prev) => ({
+                        ...prev,
+                        schoolDetails: { ...prev.schoolDetails, totalStrength: value },
+                      }))
+                    }
+                  />
+                  </div>
+                ) : (
+                  <p className="mt-8 text-sm text-amber-700">
+                    Add products in the Product catalog before creating a school.
+                  </p>
+                )}
+
+              {!editOnly ? (
+                <div className="space-y-1.5 md:col-span-2 lg:col-span-3 mt-8">
                   <Label htmlFor="schoolLogo">School Logo</Label>
                   <Input
                     id="schoolLogo"
@@ -1580,8 +2460,10 @@ export default function AdminManagement() {
                     </div>
                   )}
                 </div>
-              </div>
+              ) : null}
 
+              {!editOnly ? (
+              <>
               <p className="mb-3 mt-8 text-xs sm:text-sm font-semibold text-gray-900">Admin portal access</p>
               <div className="rounded-lg border border-slate-200 bg-slate-50/90 px-4 py-4">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -1697,44 +2579,56 @@ export default function AdminManagement() {
                   </div>
                 )}
               </div>
+              </>
+              ) : null}
             </div>
             <div className="flex shrink-0 justify-end gap-3 border-t bg-background px-4 sm:px-6 lg:px-8 py-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
-              <Button variant="outline" onClick={() => setIsAddDialogOpen(false)}>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setIsAddDialogOpen(false);
+                  if (editOnly) onEmbedComplete?.();
+                }}
+              >
                 Cancel
               </Button>
               <Button onClick={handleAddAdmin} disabled={isAddingAdmin}>
-                {isAddingAdmin ? "Adding..." : "Add School"}
+                {isAddingAdmin ? (editOnly ? "Saving..." : "Adding...") : editOnly ? "Save school" : "Add School"}
               </Button>
             </div>
-          </DialogContent>
-        </Dialog>
+        </DialogShell>
 
         {/* Edit Admin Dialog */}
-        <Dialog
+        <DialogShell
           open={isEditDialogOpen}
+          inline={editOnly}
+          modal={!editOnly}
           onOpenChange={(open) => {
             setIsEditDialogOpen(open);
             if (!open) {
               setEditingAdmin(null);
               resetEditPasswordUi();
+              if (editOnly) onEmbedComplete?.();
             }
           }}
+          contentClassName={editOnly
+            ? "flex max-h-none w-full max-w-none flex-col gap-0 overflow-hidden rounded-2xl border-0 bg-white p-0 shadow-none"
+            : SCHOOL_DIALOG_CONTENT_CLASS}
+          contentProps={{ onOpenAutoFocus: (e) => e.preventDefault() }}
         >
-          <DialogContent
-            className={SCHOOL_DIALOG_CONTENT_CLASS}
-            onOpenAutoFocus={(e) => e.preventDefault()}
-          >
             <DialogHeader className="shrink-0 space-y-1 border-b px-4 sm:px-6 lg:px-8 py-4 text-left">
-              <DialogTitle>Edit School</DialogTitle>
+              <DialogTitle>{editOnly ? "Edit school" : "Edit School"}</DialogTitle>
+              {!editOnly ? (
               <DialogDescription>
                 Update administrator and school details. On desktop this panel uses a wide layout so fields are easier to read.
               </DialogDescription>
+              ) : null}
             </DialogHeader>
             <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-y-contain px-4 sm:px-6 lg:px-8 py-5 pb-8 [-webkit-overflow-scrolling:touch]">
-              <p className="mb-3 text-xs sm:text-sm font-semibold text-gray-900">Administrator</p>
+              <p id="school-section-admin" className="mb-3 text-xs sm:text-sm font-semibold text-gray-900">Administrator</p>
               <div className={SCHOOL_FORM_GRID_CLASS}>
                 <div className="space-y-1.5">
-                  <Label htmlFor="edit-name">Full Name *</Label>
+                  <Label htmlFor="edit-name">{editOnly ? "Admin name *" : "Full Name *"}</Label>
                   <Input
                     id="edit-name"
                     value={editAdmin.name}
@@ -1744,17 +2638,46 @@ export default function AdminManagement() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="edit-email">Email *</Label>
+                  <Label htmlFor="edit-username">Username (login) *</Label>
                   <Input
-                    id="edit-email"
-                    type="email"
-                    value={editAdmin.email}
-                    onChange={(e) => setEditAdmin({ ...editAdmin, email: e.target.value })}
-                    placeholder="Administrator email"
-                    className={SCHOOL_FORM_FIELD_CLASS}
+                    id="edit-username"
+                    value={editAdmin.username}
+                    onChange={(e) => setEditAdmin({ ...editAdmin, username: e.target.value })}
+                    placeholder="Enter username"
+                    className={cn(SCHOOL_FORM_FIELD_CLASS, "font-mono")}
+                    autoComplete="off"
                   />
                 </div>
                 <div className="space-y-1.5 lg:col-span-1">
+                  {editOnly ? (
+                    <>
+                      <Label htmlFor="edit-embed-password">New password (optional)</Label>
+                      <div className="relative">
+                        <Input
+                          id="edit-embed-password"
+                          type={showEditNewPassword ? "text" : "password"}
+                          value={editNewPassword}
+                          onChange={(e) => setEditNewPassword(e.target.value)}
+                          placeholder="Leave blank to keep current password"
+                          className={cn(SCHOOL_FORM_FIELD_CLASS, "pr-10")}
+                          autoComplete="new-password"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowEditNewPassword((prev) => !prev)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-slate-500 hover:text-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-400/40"
+                          aria-label={showEditNewPassword ? "Hide password" : "Show password"}
+                        >
+                          {showEditNewPassword ? (
+                            <EyeOff className="h-3 w-3 sm:h-4 sm:w-4" />
+                          ) : (
+                            <Eye className="h-3 w-3 sm:h-4 sm:w-4" />
+                          )}
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
                   <Label htmlFor="edit-password-mask">Password</Label>
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                     <Input
@@ -1819,6 +2742,8 @@ export default function AdminManagement() {
                       </div>
                     </div>
                   )}
+                    </>
+                  )}
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="edit-contactPerson">Primary contact name</Label>
@@ -1877,6 +2802,7 @@ export default function AdminManagement() {
                     className={SCHOOL_FORM_FIELD_CLASS}
                   />
                 </div>
+                {!editOnly ? (
                 <div className="flex items-end space-x-2 pb-2 md:col-span-2 lg:col-span-3">
                   <input
                     type="checkbox"
@@ -1889,8 +2815,334 @@ export default function AdminManagement() {
                     Active Account
                   </Label>
                 </div>
+                ) : null}
               </div>
 
+              {editOnly ? (
+                <>
+              <p id="school-section-school" className="mb-3 mt-8 text-xs sm:text-sm font-semibold text-gray-900">School information</p>
+              <div className={SCHOOL_FORM_GRID_CLASS}>
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label htmlFor="edit-schoolName">School name *</Label>
+                  <Input
+                    id="edit-schoolName"
+                    value={editAdmin.schoolName}
+                    onChange={(e) => setEditAdmin({ ...editAdmin, schoolName: e.target.value })}
+                    placeholder="School name"
+                    className={SCHOOL_FORM_FIELD_CLASS}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-schoolCode">School code *</Label>
+                  <Input
+                    id="edit-schoolCode"
+                    value={editAdmin.schoolCode}
+                    onChange={(e) =>
+                      setEditAdmin({
+                        ...editAdmin,
+                        schoolCode: sanitizeSchoolCodeInput(e.target.value),
+                      })
+                    }
+                    placeholder="e.g. ABC_HIGH_SCHOOL"
+                    className={SCHOOL_FORM_FIELD_CLASS}
+                    autoComplete="off"
+                  />
+                </div>
+                <SchoolLocationFields
+                  idPrefix="edit-"
+                  anchorId="school-section-location"
+                  fieldClass={SCHOOL_FORM_FIELD_CLASS}
+                  stateOptions={stateOptions}
+                  state={editAdmin.state}
+                  onStateChange={(value) =>
+                    setEditAdmin((prev) => ({
+                      ...prev,
+                      state: value,
+                      schoolDetails: { ...prev.schoolDetails, state: value },
+                    }))
+                  }
+                  district={editAdmin.schoolDetails.district}
+                  onDistrictChange={(value) =>
+                    setEditAdmin((prev) => ({
+                      ...prev,
+                      schoolDetails: { ...prev.schoolDetails, district: value },
+                    }))
+                  }
+                  customDistrict={editAdminCustomDistrict}
+                  onCustomDistrictChange={setEditAdminCustomDistrict}
+                  city={editAdmin.schoolDetails.city}
+                  onCityChange={(value) =>
+                    setEditAdmin((prev) => ({
+                      ...prev,
+                      schoolDetails: { ...prev.schoolDetails, city: value },
+                    }))
+                  }
+                />
+              </div>
+
+              <p className="mb-3 mt-8 text-xs sm:text-sm font-semibold text-gray-900">Address (optional)</p>
+              <div className={SCHOOL_FORM_GRID_CLASS}>
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-doorNo">Door / plot no.</Label>
+                  <Input
+                    id="edit-doorNo"
+                    value={editAdmin.schoolDetails.doorNo}
+                    onChange={(e) =>
+                      setEditAdmin({
+                        ...editAdmin,
+                        schoolDetails: { ...editAdmin.schoolDetails, doorNo: e.target.value },
+                      })
+                    }
+                    className={SCHOOL_FORM_FIELD_CLASS}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-street">Street</Label>
+                  <Input
+                    id="edit-street"
+                    value={editAdmin.schoolDetails.street}
+                    onChange={(e) =>
+                      setEditAdmin({
+                        ...editAdmin,
+                        schoolDetails: { ...editAdmin.schoolDetails, street: e.target.value },
+                      })
+                    }
+                    className={SCHOOL_FORM_FIELD_CLASS}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-area">Zone *</Label>
+                  <Input
+                    id="edit-area"
+                    value={editAdmin.schoolDetails.area}
+                    onChange={(e) =>
+                      setEditAdmin({
+                        ...editAdmin,
+                        schoolDetails: { ...editAdmin.schoolDetails, area: e.target.value },
+                      })
+                    }
+                    className={SCHOOL_FORM_FIELD_CLASS}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-pin">Pincode</Label>
+                  <Input
+                    id="edit-pin"
+                    value={editAdmin.pin}
+                    onChange={(e) => setEditAdmin({ ...editAdmin, pin: e.target.value })}
+                    className={SCHOOL_FORM_FIELD_CLASS}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-medium">Medium</Label>
+                  <Select
+                    value={editAdmin.schoolDetails.medium || undefined}
+                    onValueChange={(value) =>
+                      setEditAdmin({
+                        ...editAdmin,
+                        schoolDetails: { ...editAdmin.schoolDetails, medium: value },
+                      })
+                    }
+                  >
+                    <SelectTrigger id="edit-medium" className={SCHOOL_FORM_FIELD_CLASS}>
+                      <SelectValue placeholder="Select medium" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {mediumOptions.map((m) => (
+                        <SelectItem key={m.value} value={m.value}>
+                          {m.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-classesFrom">Classes from</Label>
+                  <Input
+                    id="edit-classesFrom"
+                    value={editAdmin.schoolDetails.classesFrom}
+                    onChange={(e) =>
+                      setEditAdmin({
+                        ...editAdmin,
+                        schoolDetails: { ...editAdmin.schoolDetails, classesFrom: e.target.value },
+                      })
+                    }
+                    placeholder="e.g. 6"
+                    className={SCHOOL_FORM_FIELD_CLASS}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-classesTo">Classes to</Label>
+                  <Input
+                    id="edit-classesTo"
+                    value={editAdmin.schoolDetails.classesTo}
+                    onChange={(e) =>
+                      setEditAdmin({
+                        ...editAdmin,
+                        schoolDetails: { ...editAdmin.schoolDetails, classesTo: e.target.value },
+                      })
+                    }
+                    placeholder="e.g. 10"
+                    className={SCHOOL_FORM_FIELD_CLASS}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-schoolType">School type</Label>
+                  <Select
+                    value={editAdmin.schoolDetails.schoolType || undefined}
+                    onValueChange={(value) =>
+                      setEditAdmin({
+                        ...editAdmin,
+                        schoolDetails: { ...editAdmin.schoolDetails, schoolType: value },
+                      })
+                    }
+                  >
+                    <SelectTrigger id="edit-schoolType" className={SCHOOL_FORM_FIELD_CLASS}>
+                      <SelectValue placeholder="Select school type" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {schoolTypeOptions.map((t) => (
+                        <SelectItem key={t.value} value={t.value}>
+                          {t.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="mt-8 md:col-span-2 lg:col-span-3 rounded-xl border border-amber-200/80 bg-amber-50/60 p-4">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="space-y-1">
+                    <p className="text-sm font-semibold text-slate-900">Abacus portal</p>
+                    <p className="text-xs text-slate-600">
+                      Enable for Abacus schools, or pick <strong>Abacus</strong> from Products below.
+                      Teachers and students sign in with their LMS usernames.
+                    </p>
+                    {abacusCatalogProduct ? (
+                      <p className="text-xs text-amber-900">
+                        Catalog: <strong>{abacusCatalogProduct.name}</strong> ({abacusCatalogProduct.code})
+                      </p>
+                    ) : (
+                      <p className="text-xs text-amber-800">
+                        No Abacus product in catalog — create one in Products (name or code should include &quot;Abacus&quot;).
+                      </p>
+                    )}
+                  </div>
+                  <Switch
+                    checked={editSchoolAbacusEnabled}
+                    onCheckedChange={(checked) => {
+                      setEditSchoolAbacusEnabled(checked);
+                      if (checked) {
+                        setEditProductAssignments((rows) =>
+                          upsertAbacusAssignmentRow(rows, catalogProducts),
+                        );
+                      } else {
+                        const remaining = stripAbacusAssignmentRows(
+                          editProductAssignments,
+                          catalogProducts,
+                        );
+                        const product = defaultNonAbacusProduct(catalogProducts);
+                        setEditProductAssignments(
+                          remaining.length
+                            ? remaining
+                            : product
+                              ? [newProductAssignmentRow(product.code, product)]
+                              : [newProductAssignmentRow()],
+                        );
+                        setEditSchoolAbacus({ category: "", level: "" });
+                      }
+                    }}
+                    aria-label="Toggle Abacus portal"
+                  />
+                </div>
+                {editFormHasAbacus ? (
+                  <div className="mt-4">
+                    <AbacusCategoryLevelFields
+                      catalog={abacusCatalog}
+                      category={editSchoolAbacus.category}
+                      level={editSchoolAbacus.level}
+                      onCategoryChange={(value) =>
+                        setEditSchoolAbacus((prev) => ({ ...prev, category: value, level: "" }))
+                      }
+                      onLevelChange={(value) =>
+                        setEditSchoolAbacus((prev) => ({ ...prev, level: value }))
+                      }
+                      fieldClass={SCHOOL_FORM_FIELD_CLASS}
+                      levelLabel="Level (ceiling)"
+                    />
+                  </div>
+                ) : null}
+              </div>
+
+              {catalogProducts.length > 0 ? (
+                <div id="school-section-products" className="mt-8">
+                  <p className="mb-1 text-xs sm:text-sm font-semibold text-gray-900">
+                    {editFormHasAbacus &&
+                    !productAssignmentRowsIncludeAbacus(editProductAssignments, catalogProducts)
+                      ? "Book products (optional)"
+                      : "Products & student strength *"}
+                  </p>
+                  {editFormHasAbacus &&
+                  !productAssignmentRowsIncludeAbacus(editProductAssignments, catalogProducts) ? (
+                    <p className="mb-3 text-xs text-slate-600">
+                      Abacus portal is enabled — add IIT / EEL only if this school also uses those books.
+                    </p>
+                  ) : (
+                    <p className="mb-3 text-xs text-slate-600">
+                      Choose IIT, EEL, Abacus, or any product from your catalog.
+                    </p>
+                  )}
+                  <SchoolProductAssignmentEditor
+                    rows={editProductAssignments}
+                    onChange={(rows) => {
+                      setEditProductAssignments(rows);
+                      const hasAbacus = productAssignmentRowsIncludeAbacus(rows, catalogProducts);
+                      if (hasAbacus) {
+                        setEditSchoolAbacusEnabled(true);
+                      } else if (editSchoolAbacusEnabled) {
+                        setEditSchoolAbacusEnabled(false);
+                        setEditSchoolAbacus({ category: "", level: "" });
+                      }
+                      const { productCodes, primaryProductCode } = deriveProductsFromAssignments(rows);
+                      const p = catalogProducts.find((x) => x.code === primaryProductCode);
+                      setEditAdmin((prev) => ({
+                        ...prev,
+                        productCodes,
+                        primaryProductCode,
+                        isVishwamEduExclusive: !!p?.isPremium,
+                      }));
+                    }}
+                    catalogProducts={catalogProducts}
+                    fieldClass={SCHOOL_FORM_FIELD_CLASS}
+                    defaultMaxStrength={editAdmin.schoolDetails.totalStrength}
+                    onDefaultMaxStrengthChange={(value) =>
+                      setEditAdmin((prev) => ({
+                        ...prev,
+                        schoolDetails: { ...prev.schoolDetails, totalStrength: value },
+                      }))
+                    }
+                  />
+                </div>
+              ) : (
+                <p className="mt-8 text-sm text-amber-700">
+                  Add products in the Product catalog before editing school licenses.
+                </p>
+              )}
+
+              <div className="mt-8 flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/90 px-4 py-3">
+                <Label htmlFor="edit-embed-isActive" className="cursor-pointer text-sm font-medium">
+                  School active
+                </Label>
+                <Switch
+                  id="edit-embed-isActive"
+                  checked={editAdmin.isActive}
+                  onCheckedChange={(checked) => setEditAdmin({ ...editAdmin, isActive: checked })}
+                />
+              </div>
+                </>
+              ) : (
+                <>
               <p className="mb-3 mt-8 text-xs sm:text-sm font-semibold text-gray-900">School Information</p>
               <div className={SCHOOL_FORM_GRID_CLASS}>
                 <div className="space-y-1.5 sm:col-span-2">
@@ -1948,7 +3200,7 @@ export default function AdminManagement() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor="edit-area">Area</Label>
+                  <Label htmlFor="edit-area">Zone *</Label>
                   <Input
                     id="edit-area"
                     value={editAdmin.schoolDetails.area}
@@ -1961,52 +3213,36 @@ export default function AdminManagement() {
                     className={SCHOOL_FORM_FIELD_CLASS}
                   />
                 </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="edit-city">City *</Label>
-                  <Input
-                    id="edit-city"
-                    value={editAdmin.schoolDetails.city}
-                    onChange={(e) =>
-                      setEditAdmin({
-                        ...editAdmin,
-                        schoolDetails: { ...editAdmin.schoolDetails, city: e.target.value }
-                      })
-                    }
-                    className={SCHOOL_FORM_FIELD_CLASS}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="edit-district">District *</Label>
-                  <Input
-                    id="edit-district"
-                    value={editAdmin.schoolDetails.district}
-                    onChange={(e) =>
-                      setEditAdmin({
-                        ...editAdmin,
-                        schoolDetails: { ...editAdmin.schoolDetails, district: e.target.value }
-                      })
-                    }
-                    className={SCHOOL_FORM_FIELD_CLASS}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="edit-state">State *</Label>
-                  <Select
-                    value={editAdmin.state}
-                    onValueChange={(value) => setEditAdmin({ ...editAdmin, state: value })}
-                  >
-                    <SelectTrigger id="edit-state" className={SCHOOL_FORM_FIELD_CLASS}>
-                      <SelectValue placeholder="Select" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {stateOptions.map((state) => (
-                        <SelectItem key={state.value} value={state.value}>
-                          {state.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
+                <SchoolLocationFields
+                  idPrefix="edit-"
+                  anchorId="school-section-location"
+                  fieldClass={SCHOOL_FORM_FIELD_CLASS}
+                  stateOptions={stateOptions}
+                  state={editAdmin.state}
+                  onStateChange={(value) =>
+                    setEditAdmin((prev) => ({
+                      ...prev,
+                      state: value,
+                      schoolDetails: { ...prev.schoolDetails, state: value },
+                    }))
+                  }
+                  district={editAdmin.schoolDetails.district}
+                  onDistrictChange={(value) =>
+                    setEditAdmin((prev) => ({
+                      ...prev,
+                      schoolDetails: { ...prev.schoolDetails, district: value },
+                    }))
+                  }
+                  customDistrict={editAdminCustomDistrict}
+                  onCustomDistrictChange={setEditAdminCustomDistrict}
+                  city={editAdmin.schoolDetails.city}
+                  onCityChange={(value) =>
+                    setEditAdmin((prev) => ({
+                      ...prev,
+                      schoolDetails: { ...prev.schoolDetails, city: value },
+                    }))
+                  }
+                />
                 <div className="space-y-1.5">
                   <Label htmlFor="edit-pin">Pincode</Label>
                   <Input
@@ -2017,7 +3253,12 @@ export default function AdminManagement() {
                   />
                 </div>
                 {catalogProducts.length > 0 ? (
-                  <SchoolProductAssignmentEditor
+                  <>
+                    <p className="text-sm text-slate-600 sm:col-span-2">
+                      Assign products for this school. Include <strong>ABACUS</strong> to enable the
+                      Abacus portal — teachers and students sign in with their normal LMS usernames.
+                    </p>
+                    <SchoolProductAssignmentEditor
                     rows={editProductAssignments}
                     onChange={(rows) => {
                       setEditProductAssignments(rows);
@@ -2028,12 +3269,37 @@ export default function AdminManagement() {
                         ...prev,
                         productCodes,
                         primaryProductCode,
-                        isAsliPrepExclusive: !!p?.isPremium,
+                        isVishwamEduExclusive: !!p?.isPremium,
                       }));
                     }}
                     catalogProducts={catalogProducts}
                     fieldClass={SCHOOL_FORM_FIELD_CLASS}
                   />
+                  {editFormHasAbacus ? (
+                    <div className="sm:col-span-2 rounded-xl border border-amber-200/80 bg-amber-50/60 p-4">
+                      <p className="text-sm font-semibold text-slate-900">Abacus school level</p>
+                      <p className="mt-1 text-xs text-slate-600">
+                        Highest category and level for this school. Teachers and students can have their
+                        own levels at or below this ceiling.
+                      </p>
+                      <div className="mt-4">
+                        <AbacusCategoryLevelFields
+                          catalog={abacusCatalog}
+                          category={editSchoolAbacus.category}
+                          level={editSchoolAbacus.level}
+                          onCategoryChange={(value) =>
+                            setEditSchoolAbacus((prev) => ({ ...prev, category: value, level: "" }))
+                          }
+                          onLevelChange={(value) =>
+                            setEditSchoolAbacus((prev) => ({ ...prev, level: value }))
+                          }
+                          fieldClass={SCHOOL_FORM_FIELD_CLASS}
+                          levelLabel="Level (ceiling)"
+                        />
+                      </div>
+                    </div>
+                  ) : null}
+                  </>
                 ) : null}
                 <div className="space-y-1.5">
                   <Label htmlFor="edit-medium">Medium</Label>
@@ -2165,7 +3431,11 @@ export default function AdminManagement() {
                   )}
                 </div>
               </div>
+                </>
+              )}
 
+              {!editOnly ? (
+              <>
               <p className="mb-3 mt-8 text-xs sm:text-sm font-semibold text-gray-900">Admin portal access</p>
               <div className="rounded-lg border border-slate-200 bg-slate-50/90 px-4 py-4">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -2281,6 +3551,8 @@ export default function AdminManagement() {
                   </div>
                 )}
               </div>
+              </>
+              ) : null}
             </div>
             <div className="flex shrink-0 justify-end gap-3 border-t bg-background px-4 sm:px-6 lg:px-8 py-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
               <Button
@@ -2289,19 +3561,27 @@ export default function AdminManagement() {
                   setIsEditDialogOpen(false);
                   setEditingAdmin(null);
                   resetEditPasswordUi();
+                  if (editOnly) onEmbedComplete?.();
                 }}
               >
                 Cancel
               </Button>
-              <Button onClick={handleUpdateAdmin} disabled={isUpdatingAdmin}>
-                {isUpdatingAdmin ? "Updating..." : "Update School"}
+              <Button onClick={handleUpdateAdmin} disabled={isUpdatingAdmin || editAbacusStatusLoading}>
+                {isUpdatingAdmin
+                  ? editOnly
+                    ? "Saving..."
+                    : "Updating..."
+                  : editAbacusStatusLoading
+                    ? "Checking Abacus status..."
+                    : editOnly
+                      ? "Save school"
+                      : "Update School"}
               </Button>
             </div>
-          </DialogContent>
-        </Dialog>
-        </div>
-      </SuperAdminToolbar>
+        </DialogShell>
 
+      {!editOnly ? (
+      <>
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <SuperAdminStatCard label="Total schools" value={admins?.length || 0} icon={Building2} accent="gold" />
         <SuperAdminStatCard
@@ -2328,12 +3608,13 @@ export default function AdminManagement() {
             admin.schoolName,
             admin.schoolCode,
             admin.name,
+            admin.username,
             admin.email,
             admin.state,
             admin.board,
             admin.curriculumBoard,
             curriculumDisplayLabel(admin.curriculumBoard),
-            admin.isAsliPrepExclusive ? "asli prep exclusive" : "",
+            admin.isVishwamEduExclusive ? "vishwam edu" : "",
           ]
             .filter(Boolean)
             .join(" ")
@@ -2371,13 +3652,18 @@ export default function AdminManagement() {
                       <p className="text-xs sm:text-sm text-gray-600 break-words leading-snug">Contact: {admin.name}</p>
                     )}
                     {!admin?.schoolName && (
-                    <p className="text-xs sm:text-sm text-gray-600 break-all leading-snug">{admin?.email || 'No email'}</p>
+                    <p className="text-xs sm:text-sm text-gray-600 break-all leading-snug font-mono">{admin?.username || 'No username'}</p>
                     )}
                     {admin?.schoolCode ? (
                       <p className="text-xs font-mono text-slate-500 mt-0.5">{admin.schoolCode}</p>
                     ) : null}
+                    {admin?.createdBySuperAdminUsername ? (
+                      <p className="text-xs text-emerald-700 font-medium mt-0.5">
+                        Added by {admin.createdBySuperAdminUsername}
+                      </p>
+                    ) : null}
                     {admin?.schoolName && (
-                      <p className="text-xs sm:text-sm text-gray-500 break-all leading-snug">{admin?.email || 'No email'}</p>
+                      <p className="text-xs sm:text-sm text-gray-500 break-all leading-snug font-mono">{admin?.username || 'No username'}</p>
                     )}
                     <div className="mt-1 flex flex-wrap gap-1">
                       {isUnlimitedPortalAccess(admin.permissions) ? (
@@ -2401,6 +3687,7 @@ export default function AdminManagement() {
                             productCode: code,
                             classesFrom: admin.schoolDetails?.classesFrom,
                             classesTo: admin.schoolDetails?.classesTo,
+                            maxStrength: admin.schoolDetails?.totalStrength,
                           }))
                       ).slice(0, 3).map((a, i) => (
                         <Badge key={`${a.productCode}-${i}`} variant="outline" className="text-xs break-all max-w-full">
@@ -2460,6 +3747,57 @@ export default function AdminManagement() {
                       <UsersIcon className="h-3 w-3 sm:h-4 sm:w-4 mr-1" />
                       Manage school
                     </Button>
+                    {schoolHasAbacusProduct(admin) && admin?.id ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setAbacusWorkspaceAdmin(admin)}
+                        className="hover:bg-amber-50 hover:text-amber-900 border-amber-200"
+                        title="Abacus level, teachers, and students"
+                      >
+                        <Calculator className="h-3 w-3 sm:h-4 sm:w-4 mr-1" />
+                        Abacus
+                      </Button>
+                    ) : null}
+                    {admin?.schoolId ? (
+                      <AlertDialog>
+                        <AlertDialogTrigger asChild>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="hover:bg-amber-50 hover:text-amber-900 border-amber-200"
+                            title="Reset OTT monthly download quota"
+                            disabled={resettingQuotaSchoolId === admin.schoolId}
+                          >
+                            {resettingQuotaSchoolId === admin.schoolId ? (
+                              <Loader2 className="h-3 w-3 sm:h-4 sm:w-4 animate-spin" />
+                            ) : (
+                              <RotateCcw className="h-3 w-3 sm:h-4 sm:w-4" />
+                            )}
+                          </Button>
+                        </AlertDialogTrigger>
+                        <AlertDialogContent>
+                          <AlertDialogHeader>
+                            <AlertDialogTitle>Reset OTT quota?</AlertDialogTitle>
+                            <AlertDialogDescription>
+                              Clears all counted OTT downloads for{" "}
+                              <strong>{admin.schoolName || admin.name || "this school"}</strong> for the
+                              current calendar month. Users can download again within their personal GB
+                              limits. This cannot be undone.
+                            </AlertDialogDescription>
+                          </AlertDialogHeader>
+                          <AlertDialogFooter>
+                            <AlertDialogCancel>Cancel</AlertDialogCancel>
+                            <AlertDialogAction
+                              className="bg-amber-600 hover:bg-amber-700"
+                              onClick={() => void handleResetSchoolQuota(admin.schoolId!, admin.schoolName)}
+                            >
+                              Yes, reset quota
+                            </AlertDialogAction>
+                          </AlertDialogFooter>
+                        </AlertDialogContent>
+                      </AlertDialog>
+                    ) : null}
                     <Button 
                       size="sm" 
                       variant="outline"
@@ -2470,9 +3808,8 @@ export default function AdminManagement() {
                     </Button>
                     <Button 
                       size="sm" 
-                      variant="outline" 
+                      variant="destructive" 
                       onClick={() => handleDeleteAdmin(admin?.id || '', admin?.schoolId)}
-                      className="text-red-600 hover:text-red-700 hover:bg-red-50"
                     >
                       <TrashIcon className="h-3 w-3 sm:h-4 sm:w-4" />
                     </Button>
@@ -2513,6 +3850,13 @@ export default function AdminManagement() {
         </Card>
       )}
 
+      </>
+      ) : !isEditDialogOpen && !isAddDialogOpen ? (
+        <div className="py-16 text-center text-sm text-slate-600">
+          {initialAddOpen ? "Loading add school form…" : "Opening school editor…"}
+        </div>
+      ) : null}
+
       {isMutationBusy && (
         <div
           className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40"
@@ -2534,6 +3878,21 @@ export default function AdminManagement() {
           </div>
         </div>
       )}
+      <SchoolAbacusWorkspace
+        open={!!abacusWorkspaceAdmin}
+        onOpenChange={(open) => {
+          if (!open) setAbacusWorkspaceAdmin(null);
+        }}
+        lmsAdmin={
+          abacusWorkspaceAdmin?.id
+            ? {
+                id: abacusWorkspaceAdmin.id,
+                schoolName: abacusWorkspaceAdmin.schoolName,
+                schoolCode: abacusWorkspaceAdmin.schoolCode,
+              }
+            : null
+        }
+      />
     </SuperAdminInnerPage>
   );
 }

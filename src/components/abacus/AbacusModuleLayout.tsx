@@ -15,7 +15,8 @@ import { abacusTeacherNavActiveId } from '@/lib/abacus-teacher-nav';
 import type { AbacusModulePage } from '@/lib/abacus-routes';
 
 import { AbacusDashboardSkeleton } from '@/components/abacus/AbacusPortalShell';
-import { ABACUS_THEME } from '@/lib/abacus-theme';
+import { abacusPageBg } from '@/lib/abacus-theme';
+import { pageTitle } from '@/lib/brand';
 
 
 
@@ -47,43 +48,35 @@ export function AbacusModuleLayout({ title, children, wide, requiredRole }: Abac
 
   useEffect(() => {
 
-    document.title = title ? `VISWAM LMS | ${title}` : 'VISWAM LMS | Abacus';
+    document.title = title ? pageTitle(title) : pageTitle('Abacus');
 
   }, [title]);
 
 
 
-  if (loading || !profile) {
-
+  if (loading) {
     return (
-
-      <div className="min-h-screen p-4 sm:p-6" style={{ backgroundColor: ABACUS_THEME.pageBg }}>
-
+      <div className="abacus-page-shell min-h-screen p-4 sm:p-6" style={{ backgroundColor: abacusPageBg() }}>
         <AbacusDashboardSkeleton />
-
       </div>
-
     );
-
   }
-
-
 
   if (error) {
-
     return (
-
       <div className="flex min-h-screen items-center justify-center p-6 text-sm text-red-600">
-
         {error}
-
       </div>
-
     );
-
   }
 
-
+  if (!profile) {
+    return (
+      <div className="abacus-page-shell min-h-screen p-4 sm:p-6" style={{ backgroundColor: abacusPageBg() }}>
+        <AbacusDashboardSkeleton />
+      </div>
+    );
+  }
 
   const role = profile.user.role === 'teacher' ? 'teacher' : 'student';
 

@@ -1,6 +1,6 @@
-import { useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useLocation } from 'wouter';
-import { Calculator, Lightbulb, RotateCcw, Wrench } from 'lucide-react';
+import { Calculator, ChevronLeft, ChevronRight, Lightbulb, RotateCcw, X } from 'lucide-react';
 import { AbacusModuleLayout } from '@/components/abacus/AbacusModuleLayout';
 import { AbacusDashboardSkeleton } from '@/components/abacus/AbacusPortalShell';
 import { useAbacusLegacyScripts, useAbacusStylesheet } from '@/hooks/use-abacus-legacy-scripts';
@@ -9,7 +9,9 @@ import { usePageTitle } from '@/hooks/use-page-title';
 import { ABACUS_ROUTES } from '@/lib/abacus-routes';
 import { installAbacusBrowserApi } from '@/lib/abacus-browser-api';
 import { validateTeacherQuestionForLevel } from '@/lib/abacus-teacher-question-level';
-import { ABACUS_THEME } from '@/lib/abacus-theme';
+import { abacusPageBg } from '@/lib/abacus-theme';
+import { TEACHER_TOOL_LABEL } from '@/lib/abacus-practice-labels';
+import { AbacusTeacherQuestionField } from '@/components/abacus/AbacusTeacherQuestionField';
 import type { AbacusPortalProfile } from '@/lib/abacus-api';
 import '@/styles/abacus-teacher-tool.css';
 
@@ -21,18 +23,44 @@ declare global {
 
 type TeacherToolContentProps = {
   profile: AbacusPortalProfile;
+  /** Leave fullscreen tutorial (defaults to Abacus practice hub). */
+  backHref?: string;
 };
 
-function AbacusTeacherToolContent({ profile }: TeacherToolContentProps) {
+/** Reset answer / steps / board when the tutorial question is cleared. */
+function resetTutorialAnswerUi() {
+  window.clearQuestion?.();
+  const answerEl = document.getElementById('answerResult');
+  if (answerEl) answerEl.textContent = '0';
+  const techniqueEl = document.getElementById('techniqueResult');
+  if (techniqueEl) techniqueEl.textContent = 'Ready';
+  const stepListEl = document.getElementById('stepList');
+  if (stepListEl) stepListEl.innerHTML = '';
+  const errorEl = document.getElementById('errorBox');
+  if (errorEl) {
+    errorEl.textContent = '';
+    errorEl.classList.remove('att-notice');
+  }
+}
+
+export function AbacusTeacherToolContent({
+  profile: _profile,
+  backHref = ABACUS_ROUTES.practice,
+}: TeacherToolContentProps) {
   useAbacusStylesheet();
   const [, setLocation] = useLocation();
+  const [question, setQuestion] = useState('');
+  const [keypadOpen, setKeypadOpen] = useState(false);
+  const stepsPanelRef = useRef<HTMLDivElement>(null);
+
+  const dismissKeypad = () => setKeypadOpen(false);
 
   useEffect(() => {
     installAbacusBrowserApi();
     window.validateTeacherQuestionForLevel = validateTeacherQuestionForLevel;
     void window.AbacusAPI?.ensureSession().then(() => {
       const student = JSON.parse(localStorage.getItem('student') || '{}');
-      if (student.role !== 'teacher') setLocation(ABACUS_ROUTES.home);
+      if (student.role !== 'teacher') setLocation(ABACUS_ROUTES.practice);
     });
     return () => {
       delete window.validateTeacherQuestionForLevel;
@@ -49,30 +77,49 @@ function AbacusTeacherToolContent({ profile }: TeacherToolContentProps) {
     window.initTeacherAbacusBoard?.();
   }, [loaded]);
 
+  // Keypad Clear (C) / backspace-to-empty only updates React question state —
+  // also reset answer, steps, and board so stale answers never stick.
+  useEffect(() => {
+    if (!loaded || question.trim()) return;
+    resetTutorialAnswerUi();
+  }, [question, loaded]);
+
+  useEffect(() => {
+    const panel = stepsPanelRef.current;
+    if (!panel) return;
+
+    const scrollStepsIntoView = () => {
+      if (panel.childElementCount > 0) {
+        panel.scrollTop = panel.scrollHeight;
+      }
+    };
+
+    const observer = new MutationObserver(scrollStepsIntoView);
+    observer.observe(panel, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [loaded]);
+
   return (
-    <div className="abacus-teacher-tool">
-      <header className="att-hero">
-        <div className="att-hero-text">
-          <span className="att-hero-badge">
-            <Wrench className="h-3 w-3" aria-hidden />
-            Classroom demo
-          </span>
-          <h1>Teacher Tool</h1>
-          <p>
-            Use the interactive soroban to demonstrate problems live. Enter a math expression and
-            step through the solution with your students.
-          </p>
-          <div className="att-hero-tips">
-            <span className="att-tip">125+47</span>
-            <span className="att-tip">200-38</span>
-            <span className="att-tip">15*4</span>
-            <span className="att-tip">84/7</span>
-          </div>
-        </div>
-      </header>
+    <div
+      className="abacus-teacher-tool abacus-teacher-tool--fullscreen"
+      role="dialog"
+      aria-label={TEACHER_TOOL_LABEL}
+    >
+      <div className="att-fullscreen-bar">
+        <h1 className="att-fullscreen-title">{TEACHER_TOOL_LABEL}</h1>
+        <button
+          type="button"
+          className="att-btn att-btn-ghost att-fullscreen-close"
+          onClick={() => setLocation(backHref)}
+          aria-label="Close tutorial"
+        >
+          <X className="h-4 w-4" aria-hidden />
+          Close
+        </button>
+      </div>
 
       {!loaded && !error ? (
-        <p className="att-loading text-slate-500">Loading teacher tool…</p>
+        <p className="att-loading text-slate-500">Loading {TEACHER_TOOL_LABEL.toLowerCase()}…</p>
       ) : null}
       {error ? <p className="att-load-error">{error}</p> : null}
 
@@ -108,40 +155,59 @@ function AbacusTeacherToolContent({ profile }: TeacherToolContentProps) {
           </section>
 
           <section className="att-card att-question-card" aria-label="Question workspace">
-            <div className="att-card-head">
-              <h2>Write your question</h2>
-              <span>
-                Level: {profile.user.category} · {profile.user.level}
-              </span>
-            </div>
-
             <div id="errorBox" className="att-error" role="alert" />
 
-            <textarea
-              id="question_box"
-              placeholder="e.g. 125 + 47  or  50 times 3"
-              aria-label="Math question input"
+            <AbacusTeacherQuestionField
+              value={question}
+              onChange={setQuestion}
+              placeholder="Type question"
+              keypadOpen={keypadOpen}
+              onKeypadOpenChange={setKeypadOpen}
             />
 
             <div className="att-actions">
               <button
                 type="button"
                 className="att-btn att-btn-primary"
-                onClick={() => window.startSolve?.()}
+                onClick={() => {
+                  dismissKeypad();
+                  window.startSolve?.();
+                }}
               >
                 Show answer
               </button>
               <button
                 type="button"
                 className="att-btn att-btn-secondary"
-                onClick={() => window.nextStep?.()}
+                onClick={() => {
+                  dismissKeypad();
+                  window.previousStep?.();
+                }}
               >
-                Next step
+                <ChevronLeft className="h-4 w-4 shrink-0" aria-hidden />
+                Previous
+              </button>
+              <button
+                type="button"
+                className="att-btn att-btn-secondary"
+                onClick={() => {
+                  dismissKeypad();
+                  window.nextStep?.();
+                }}
+              >
+                Next
+                <ChevronRight className="h-4 w-4 shrink-0" aria-hidden />
               </button>
               <button
                 type="button"
                 className="att-btn att-btn-outline"
-                onClick={() => window.clearQuestion?.()}
+                onClick={() => {
+                  dismissKeypad();
+                  setQuestion('');
+                  // Empty-question effect calls clearQuestion; call it here too so
+                  // Clear still works when the field was already empty.
+                  resetTutorialAnswerUi();
+                }}
               >
                 Clear
               </button>
@@ -157,27 +223,27 @@ function AbacusTeacherToolContent({ profile }: TeacherToolContentProps) {
               </div>
             </div>
           </section>
-        </div>
 
-        <section className="att-card att-steps-card" aria-label="Solution steps">
-          <div className="att-card-head">
-            <h2>Step-by-step solution</h2>
-            <span>Click Show answer, then Next step</span>
-          </div>
-          <div className="steps-panel" id="stepList" />
-        </section>
+          <section className="att-card att-steps-card" aria-label="Solution steps">
+            <div className="att-card-head">
+              <h2>Step-by-step solution</h2>
+              <span>Click Show answer, then Previous / Next</span>
+            </div>
+            <div className="steps-panel" id="stepList" ref={stepsPanelRef} />
+          </section>
+        </div>
       </div>
     </div>
   );
 }
 
 export default function AbacusTeacherToolPage() {
-  usePageTitle('Teacher Tool');
+  usePageTitle(TEACHER_TOOL_LABEL);
   const { loading, profile, error } = useAbacusPortal({ role: 'teacher', strict: true });
 
   if (loading) {
     return (
-      <div className="min-h-screen p-6" style={{ backgroundColor: ABACUS_THEME.pageBg }}>
+      <div className="abacus-page-shell min-h-screen p-6" style={{ backgroundColor: abacusPageBg() }}>
         <AbacusDashboardSkeleton />
       </div>
     );
@@ -192,8 +258,8 @@ export default function AbacusTeacherToolPage() {
   }
 
   return (
-    <AbacusModuleLayout page="teacher" title="Teacher Tool" wide requiredRole="teacher">
-      <AbacusTeacherToolContent profile={profile} />
+    <AbacusModuleLayout page="teacher" title={TEACHER_TOOL_LABEL} wide requiredRole="teacher">
+      <AbacusTeacherToolContent profile={profile} backHref={ABACUS_ROUTES.practice} />
     </AbacusModuleLayout>
   );
 }

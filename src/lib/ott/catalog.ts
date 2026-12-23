@@ -75,7 +75,7 @@ export type OttCatalogResult = {
 
 export async function fetchOttCatalog(): Promise<OttCatalogResult> {
   try {
-    const res = await fetch(`${API_BASE_URL}/api/student/asli-prep-content?type=Video&channel=ott`, {
+    const res = await fetch(`${API_BASE_URL}/api/student/vishwam-edu-content?type=Video&channel=ott`, {
       headers: authHeaders(),
     });
     const json = await res.json().catch(() => ({}));
@@ -146,7 +146,7 @@ export function buildHomeSections(
     .flatMap(([, vids]) => vids.slice(0, 2))
     .slice(0, 12);
 
-  return [
+  return ([
     { id: "continue", title: "Continue Watching", subtitle: "Pick up where you left off", videos: byContinue.slice(0, 12) },
     { id: "recommended", title: "Recommended For You", subtitle: "Personalized for your journey", videos: videos.slice(0, 12) },
     { id: "trending", title: "Trending Courses", subtitle: "Most watched this week", videos: sortedViews.slice(0, 12) },
@@ -158,7 +158,7 @@ export function buildHomeSections(
     { id: "featured", title: "Featured Courses", videos: sortedViews.slice(0, 10) },
     { id: "top-rated", title: "Top Rated Content", videos: sortedViews.slice(0, 10) },
     { id: "new-releases", title: "New Releases", videos: sortedRecent.slice(0, 10) },
-  ].filter((s) => s.id === "continue" ? s.videos.length > 0 : s.videos.length > 0);
+  ] satisfies OttContentSection[]).filter((s) => s.videos.length > 0);
 }
 
 export function searchVideos(
